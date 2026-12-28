@@ -217,7 +217,7 @@ class TestRelease:
 
         call.release(parent_ctx)
 
-        assert not parent_ctx.has_value("call_method_pending_0")
+        assert parent_ctx.get_node_state("pending") is None
         assert child._contexts == {}
         assert trigger.get_subscriptions() == []
 

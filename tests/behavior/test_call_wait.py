@@ -21,6 +21,7 @@ from machine_data_model.nodes.composite_method.composite_method_node import (
 from machine_data_model.nodes.method_node import MethodNode
 from machine_data_model.nodes.variable_node import (
     NumericalVariableNode,
+    ObjectVariableNode,
     StringVariableNode,
     VariableNode,
 )
@@ -131,11 +132,8 @@ class Setup:
         context = self.parent._contexts.get(context_id)
         if context is None:
             return []
-        return [
-            key
-            for key in context._locals
-            if key.startswith(("call_method_wait", "call_method_deadline"))
-        ]
+        # The call is the first node of the graph.
+        return list(context._node_state.get(0, {}))
 
 
 kinds = pytest.mark.parametrize("composite_callee", [False, True])
@@ -448,9 +446,7 @@ class TestCompositeCalleeThatPends:
         # The requires held: the callee started and waits on its own node.
         context_id = result.return_values["@context_id"]
         context = parent._contexts[context_id]
-        assert not [
-            k for k in context._locals if k.startswith("call_method_wait")
-        ]
+        assert list(context._node_state[0]) == ["pending"]
         assert mode.get_subscriptions() == []
 
 
@@ -486,7 +482,7 @@ class TestTimeout:
 
         context = setup.parent._contexts[context_id]
         (key,) = deadline_keys(setup, context_id)
-        assert context.get_value(key) == 1030.0
+        assert context.get_node_state(key) == 1030.0
 
     def test_without_a_timeout_there_is_no_deadline(
         self, composite_callee: bool, clock: FakeClock
@@ -515,7 +511,7 @@ class TestTimeout:
 
         context = setup.parent._contexts[context_id]
         assert context.is_active()
-        assert context.get_value(key) == 1030.0
+        assert context.get_node_state(key) == 1030.0
         assert setup.subscribers(setup.mode) == [context_id]
 
     def test_after_the_deadline_it_fails_with_timeout(
@@ -877,12 +873,12 @@ class TestCalleeThatWritesWatchedVariables:
         context_id = setup.start()
         (key,) = deadline_keys(setup, context_id)
         context = setup.parent._contexts[context_id]
-        deadline = context.get_value(key)
+        deadline = context.get_node_state(key)
 
         setup.level.write(3)
         setup.resume(context_id)
 
-        assert context.get_value(key) == deadline
+        assert context.get_node_state(key) == deadline
 
 
 class Scripted(NumericalVariableNode):
@@ -1230,8 +1226,84 @@ class TestWaitTraceDetails:
         setup = Setup()
         context_id = setup.start()
         context = setup.parent._contexts[context_id]
-        assert any("trace" in key for key in context._locals)
+        assert context.get_node_state("wait_trace") is not None
 
         setup.parent.abort_context(context_id)
 
-        assert not any("trace" in key for key in context._locals)
+        assert context.get_node_state("wait_trace") is None
+
+
+def object_setup() -> tuple[Setup, ObjectVariableNode, NumericalVariableNode]:
+    """A callee that requires `x == 1`, where `x` is a property of `obj`."""
+    setup = Setup(requires=[Condition("/root/obj/x", EQ, 1)])
+    x = NumericalVariableNode(id="x", name="x", value=0)
+    obj = ObjectVariableNode(id="obj", name="obj", properties={"x": x})
+    for node in (obj, x):
+        node.set_subscription_callback(setup.on_change)
+    setup.data_model.root.add_child(obj)
+    setup.data_model._register_nodes(setup.data_model.root)
+    return setup, obj, x
+
+
+class TestObjectWrite:
+    def test_writing_the_object_wakes_a_wait_on_a_property(self) -> None:
+        setup, obj, x = object_setup()
+        context_id = setup.start()
+        assert setup.subscribers(x) == [context_id]
+
+        assert obj.write({"x": 1})
+
+        assert setup.woken == [context_id]
+        assert setup.resume(context_id).error is None
+        assert setup.callee_runs() == 1
+        assert setup.after.runs == 1
+        assert setup.subscribers(x) == []
+
+    def test_a_rejected_object_write_wakes_nobody(self) -> None:
+        setup, obj, x = object_setup()
+        context_id = setup.start()
+        obj.set_post_update_value_callback(lambda prev, curr: False)
+
+        assert not obj.write({"x": 1})
+
+        assert setup.woken == []
+        assert x.read() == 0
+        assert setup.subscribers(x) == [context_id]
+
+
+class TestNodeStateIsNotAParameter:
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "call_method_deadline_0",
+            "call_method_wait_0",
+            "call_method_wait_trace_0",
+            "call_method_pending_0",
+        ],
+    )
+    @pytest.mark.parametrize("composite_callee", [False, True])
+    def test_a_parameter_never_collides_with_the_node_state(
+        self, composite_callee: bool, name: str, clock: FakeClock
+    ) -> None:
+        setup = Setup(
+            composite_callee,
+            timeout=30,
+            parent_parameters=[NumericalVariableNode(name=name, value=0)],
+        )
+
+        context_id = setup.start()
+
+        context = setup.parent._contexts[context_id]
+        assert context.is_active()
+        assert context.get_value(name) == 0
+        assert setup.subscribers(setup.mode) == [context_id]
+
+        clock.now += 29
+        assert setup.resume(context_id).error is None
+        clock.now += 1
+        result = setup.resume(context_id)
+
+        assert result.error is not None
+        assert result.error.code is ExecutionErrorCode.TIMEOUT
+        assert context.get_value(name) == 0
+        assert setup.wait_keys(context_id) == []

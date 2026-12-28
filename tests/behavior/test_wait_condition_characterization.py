@@ -472,8 +472,8 @@ class TestCallMethodNodeCompositeCallee:
         assert parent_ctx.is_active()
         assert parent_ctx.get_pc() == 0
 
-        # CallMethodNode stored the callee context id under a pc-based key.
-        child_ctx_id = parent_ctx.get_value("call_method_pending_0")
+        # CallMethodNode stored the callee context id in its node state.
+        child_ctx_id = parent_ctx.get_node_state("pending")
         child_ctx = child._get_context(child_ctx_id)
         assert child_ctx.is_active()
         assert not child.is_terminated(child_ctx_id)
@@ -496,7 +496,7 @@ class TestCallMethodNodeCompositeCallee:
             "parent_result": 42
         }
         # Pending bookkeeping was cleaned by CallMethodNode on completion.
-        assert not parent_ctx.has_value("call_method_pending_0")
+        assert "pending" not in parent_ctx._node_state[0]
         with pytest.raises(ContextNotFoundError):
             child._get_context(child_ctx_id)
 
@@ -507,7 +507,7 @@ class TestCallMethodNodeCompositeCallee:
         ret = parent()
         parent_ctx_id = ret.return_values["@context_id"]
         parent_ctx = parent._get_context(parent_ctx_id)
-        child_ctx_id = parent_ctx.get_value("call_method_pending_0")
+        child_ctx_id = parent_ctx.get_node_state("pending")
 
         resumed = parent.resume_execution(parent_ctx_id)
 
@@ -515,7 +515,7 @@ class TestCallMethodNodeCompositeCallee:
         # without calling the child again.
         assert set(resumed.return_values) == {"@context_id"}
         assert parent_ctx.is_active()
-        assert parent_ctx.get_value("call_method_pending_0") == child_ctx_id
+        assert parent_ctx.get_node_state("pending") == child_ctx_id
         assert len(child._contexts) == 1
         assert len(trigger.get_subscriptions()) == 1
 
@@ -529,7 +529,7 @@ class TestCallMethodNodeCompositeCallee:
         assert trigger.get_subscriptions() == []
         # No pending key is left behind for a synchronously-completed callee.
         assert all(
-            not c.has_value("call_method_pending_0")
+            "pending" not in c._node_state.get(0, {})
             for c in parent._contexts.values()
         )
         # A composite that completes synchronously hands its result straight
@@ -551,8 +551,8 @@ class TestCallMethodNodeCompositeCallee:
         assert first != second
         assert len(trigger.get_subscriptions()) == 2
         child_ids = {
-            parent._get_context(first).get_value("call_method_pending_0"),
-            parent._get_context(second).get_value("call_method_pending_0"),
+            parent._get_context(first).get_node_state("pending"),
+            parent._get_context(second).get_node_state("pending"),
         }
         assert len(child_ids) == 2
 

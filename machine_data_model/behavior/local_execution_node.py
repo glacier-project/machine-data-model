@@ -57,6 +57,13 @@ _MAX_TRACED_CONDITION = 256
 # Longest message of a `TIMEOUT` error, in characters.
 _MAX_TIMEOUT_MESSAGE = 768
 
+# Keys of the state a `CallMethodNode` keeps in the context: the id of the
+# callee context, the watched variables, the deadline and the trace data.
+_PENDING = "pending"
+_WATCHED = "watched"
+_DEADLINE = "deadline"
+_WAIT_TRACE = "wait_trace"
+
 __all__ = [
     "CallMethodNode",
     "LocalExecutionNode",
@@ -602,11 +609,9 @@ class CallMethodNode(LocalExecutionNode):
         )
 
         try:
-            pending_key = f"call_method_pending_{context.get_pc()}"
-            if not context.has_value(pending_key):
+            pending_context_id = context.pop_node_state(_PENDING)
+            if pending_context_id is None:
                 return []
-            pending_context_id = context.get_value(pending_key)
-            context.delete_value(pending_key)
             ref_method = self._get_ref_node(context)
             if isinstance(
                 ref_method, composite_method_node.CompositeMethodNode
@@ -615,10 +620,6 @@ class CallMethodNode(LocalExecutionNode):
             return []
         finally:
             self._clear_wait(context)
-
-    def _deadline_key(self, context: ExecutionContext) -> str:
-        """Return the context key that holds the deadline of the wait."""
-        return f"call_method_deadline_{context.get_pc()}"
 
     def _deadline_passed(self, context: ExecutionContext) -> bool:
         """Start the deadline at the first wait and tell whether it is over.
@@ -641,11 +642,11 @@ class CallMethodNode(LocalExecutionNode):
         """
         if self._timeout is None:
             return False
-        key = self._deadline_key(context)
-        if not context.has_value(key):
-            context.set_value(key, time.monotonic() + self._timeout)
+        deadline = context.get_node_state(_DEADLINE)
+        if deadline is None:
+            context.set_node_state(_DEADLINE, time.monotonic() + self._timeout)
             return False
-        return bool(time.monotonic() >= context.get_value(key))
+        return bool(time.monotonic() >= deadline)
 
     def _timeout_error(
         self, ref_method: MethodNode, last: ExecutionError
@@ -676,10 +677,6 @@ class CallMethodNode(LocalExecutionNode):
             origin=last.node,
         )
 
-    def _wait_key(self, context: ExecutionContext) -> str:
-        """Return the context key that holds the variables being watched."""
-        return f"call_method_wait_{context.get_pc()}"
-
     def _watch(
         self, context: ExecutionContext, variables: tuple[VariableNode, ...]
     ) -> bool:
@@ -701,9 +698,8 @@ class CallMethodNode(LocalExecutionNode):
                 True if at least one new subscription was added.
 
         """
-        key = self._wait_key(context)
         watched: list[tuple[VariableNode, VariableSubscription]] = (
-            list(context.get_value(key)) if context.has_value(key) else []
+            context.get_node_state(_WATCHED) or []
         )
         callback = context.get_subscription_callback()
         shared = (
@@ -741,12 +737,8 @@ class CallMethodNode(LocalExecutionNode):
             if variable.subscribe(shared):
                 added = True
             kept.append((variable, shared))
-        context.set_value(key, kept)
+        context.set_node_state(_WATCHED, kept)
         return added
-
-    def _wait_trace_key(self, context: ExecutionContext) -> str:
-        """Return the context key that holds the trace data of the wait."""
-        return f"call_method_wait_trace_{context.get_pc()}"
 
     def _trace_wait_start(
         self,
@@ -765,8 +757,7 @@ class CallMethodNode(LocalExecutionNode):
                 The rejection that makes the node wait.
 
         """
-        key = self._wait_trace_key(context)
-        if context.has_value(key):
+        if context.get_node_state(_WAIT_TRACE) is not None:
             return
         data_model_id = ""
         if ref_method.data_model is not None:
@@ -779,8 +770,8 @@ class CallMethodNode(LocalExecutionNode):
             source=source,
             data_model_id=data_model_id,
         )
-        context.set_value(
-            key, (start_time, ref_method.id, source, data_model_id)
+        context.set_node_state(
+            _WAIT_TRACE, (start_time, ref_method.id, source, data_model_id)
         )
 
     def _trace_wait_end(self, context: ExecutionContext) -> None:
@@ -791,11 +782,10 @@ class CallMethodNode(LocalExecutionNode):
                 The context of the control flow graph.
 
         """
-        key = self._wait_trace_key(context)
-        if not context.has_value(key):
+        wait_trace = context.pop_node_state(_WAIT_TRACE)
+        if wait_trace is None:
             return
-        start_time, variable_id, source, data_model_id = context.get_value(key)
-        context.delete_value(key)
+        start_time, variable_id, source, data_model_id = wait_trace
         trace_wait_end(
             variable_id=variable_id,
             start_time=start_time,
@@ -834,12 +824,7 @@ class CallMethodNode(LocalExecutionNode):
                 The context of the control flow graph.
 
         """
-        key = self._wait_key(context)
-        if not context.has_value(key):
-            return
-        watched = context.get_value(key)
-        context.delete_value(key)
-        for variable, subscription in watched:
+        for variable, subscription in context.pop_node_state(_WATCHED) or []:
             variable.unsubscribe(subscription)
 
     def _clear_wait(self, context: ExecutionContext) -> None:
@@ -852,9 +837,7 @@ class CallMethodNode(LocalExecutionNode):
                 The context of the control flow graph.
 
         """
-        deadline_key = self._deadline_key(context)
-        if context.has_value(deadline_key):
-            context.delete_value(deadline_key)
+        context.pop_node_state(_DEADLINE)
         self._unwatch(context)
         self._trace_wait_end(context)
 
@@ -909,14 +892,8 @@ class CallMethodNode(LocalExecutionNode):
         if ref_method.data_model is not None:
             data_model_id = ref_method.data_model.name
 
-        pending_key = f"call_method_pending_{context.get_pc()}"
-
         if isinstance(ref_method, composite_method_node.CompositeMethodNode):
-            try:
-                pending_context_id = context.get_value(pending_key)
-            except KeyError:
-                pending_context_id = None
-
+            pending_context_id = context.get_node_state(_PENDING)
             if pending_context_id is not None:
                 if not ref_method.is_terminated(pending_context_id):
                     trace_control_flow_step(
@@ -933,7 +910,7 @@ class CallMethodNode(LocalExecutionNode):
                     callee_error = ref_method.get_error(pending_context_id)
                     assert callee_error is not None
                     ref_method.delete_context(pending_context_id)
-                    context.delete_value(pending_key)
+                    context.pop_node_state(_PENDING)
                     trace_control_flow_step(
                         node_id=self.node,
                         node_type=type(self).__name__,
@@ -952,7 +929,7 @@ class CallMethodNode(LocalExecutionNode):
                 assert ret is not None
                 context.set_all_values(**ret)
                 ref_method.delete_context(pending_context_id)
-                context.delete_value(pending_key)
+                context.pop_node_state(_PENDING)
 
                 trace_control_flow_step(
                     node_id=self.node,
@@ -1053,7 +1030,7 @@ class CallMethodNode(LocalExecutionNode):
         if isinstance(ref_method, composite_method_node.CompositeMethodNode):
             pending_context_id = res.return_values.get("@context_id")
             if pending_context_id is not None:
-                context.set_value(pending_key, pending_context_id)
+                context.set_node_state(_PENDING, pending_context_id)
 
                 parent_method = None
                 if self.parent_cfg is not None:

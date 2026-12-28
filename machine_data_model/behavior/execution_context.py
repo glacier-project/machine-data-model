@@ -156,6 +156,10 @@ class ExecutionContext:
             The unique identifier of the context.
         _locals (dict[str, Any]):
             The local variables of the context.
+        _node_state (dict[int, dict[str, Any]]):
+            The internal state of the control flow nodes, by program counter.
+            It is separate from the local variables, whose names are chosen by
+            the user.
         _pc (int):
             The program counter of the context.
         _status (ControlFlowStatus):
@@ -167,6 +171,7 @@ class ExecutionContext:
 
     _context_id: str
     _locals: dict[str, Any]
+    _node_state: dict[int, dict[str, Any]]
     _pc: int
     _status: ControlFlowStatus
     active_request: str | None
@@ -185,6 +190,7 @@ class ExecutionContext:
         """
         self._context_id = context_id
         self._locals: dict[str, Any] = {}  # local variables
+        self._node_state = {}
         self._pc = 0  # program counter
         self._status = ControlFlowStatus.READY
         self.active_request: str | None = None
@@ -268,6 +274,52 @@ class ExecutionContext:
         var_name = resolve_string_in_context(var_name, self)
         if var_name in self._locals:
             del self._locals[var_name]
+
+    def get_node_state(self, key: str) -> Any:
+        """Get a value of the internal state of the current node.
+
+        Args:
+            key (str):
+                The name of the value.
+
+        Returns:
+            Any:
+                The value, or None if it is not set.
+
+        """
+        return self._node_state.get(self._pc, {}).get(key)
+
+    def set_node_state(self, key: str, value: Any) -> None:
+        """Set a value of the internal state of the current node.
+
+        Args:
+            key (str):
+                The name of the value.
+            value (Any):
+                The value.
+
+        Raises:
+            ValueError:
+                If the context is not active.
+
+        """
+        if not self.is_active():
+            raise ValueError("Attempt to set node state on an inactive context")
+        self._node_state.setdefault(self._pc, {})[key] = value
+
+    def pop_node_state(self, key: str) -> Any:
+        """Remove a value from the internal state of the current node.
+
+        Args:
+            key (str):
+                The name of the value.
+
+        Returns:
+            Any:
+                The removed value, or None if it was not set.
+
+        """
+        return self._node_state.get(self._pc, {}).pop(key, None)
 
     def set_subscription_callback(
         self,

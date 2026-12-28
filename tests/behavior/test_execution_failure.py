@@ -253,7 +253,7 @@ class TestNestedFailure:
         started = parent()
         parent_ctx_id = started.return_values["@context_id"]
         parent_ctx = parent._get_context(parent_ctx_id)
-        assert parent_ctx.has_value("call_method_pending_0")
+        assert parent_ctx.get_node_state("pending") is not None
         assert len(child._contexts) == 1
 
         trigger.write(1)
@@ -266,7 +266,7 @@ class TestNestedFailure:
         assert error.code is ExecutionErrorCode.PRECONDITION_NOT_MET
         assert error.message.startswith("/child: ")
         assert parent_ctx.status is ControlFlowStatus.FAILED
-        assert not parent_ctx.has_value("call_method_pending_0")
+        assert "pending" not in parent_ctx._node_state[0]
         assert trigger.get_subscriptions() == []
         assert child._contexts == {}
         assert child._completed_results == {}
