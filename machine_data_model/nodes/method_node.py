@@ -760,15 +760,33 @@ class MethodNode(DataModelNode):
                 A dictionary of return values, where the keys are the names of
                 the return values.
 
+        Raises:
+            TypeError:
+                If `ret` is a mapping.
+            ValueError:
+                If the number of values is not the number of declared returns.
+
         """
-        ret_dict = {}
-        assert not isinstance(ret, Mapping), "Return value cannot be a mapping."
-        f" Received {ret} of type {type(ret)}."
-        ret = ret if isinstance(ret, list | tuple) else (ret,)
-        for index, return_value in enumerate(ret):
-            ret_dict[self._returns[index].name] = return_value
-        assert len(ret_dict) == len(self._returns), f"{ret_dict}"
-        return ret_dict
+        if isinstance(ret, Mapping):
+            raise TypeError(
+                f"method '{self.qualified_name}' returned a "
+                f"{type(ret).__name__}: the return values cannot be a mapping"
+            )
+        if ret is None and not self._returns:
+            # "No result" of a callback or connector without outputs. With
+            # declared returns None is a value like any other.
+            ret = ()
+        values = ret if isinstance(ret, list | tuple) else (ret,)
+        if len(values) != len(self._returns):
+            names = [return_value.name for return_value in self._returns]
+            raise ValueError(
+                f"method '{self.qualified_name}' declares {len(names)} return "
+                f"value(s) {names}, but received {len(values)}"
+            )
+        return {
+            return_value.name: value
+            for return_value, value in zip(self._returns, values, strict=True)
+        }
 
     def __str__(self) -> str:
         """Returns a string representation of the MethodNode.
