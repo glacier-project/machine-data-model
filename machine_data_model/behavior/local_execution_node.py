@@ -1274,6 +1274,10 @@ class WaitConditionNode(LocalExecutionNode):
                 # the context so that unsubscribe will remove the correct
                 # subscription later.
                 ref_variable.subscribe(subscription)
+                # A change between the read and the subscription notified
+                # nobody: look again, now that the next one will.
+                if compare(self._op, ref_variable.read(), rhs):
+                    return self.execute(context)
 
         # Condition met - stop waiting
         else:

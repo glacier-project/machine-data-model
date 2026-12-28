@@ -5,7 +5,11 @@ Frost protocol messages, managing communication with the machine data model
 including variable operations, method invocations, and protocol management.
 """
 
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 import logging
+import threading
 from typing import Any
 
 from typing_extensions import override
@@ -185,6 +189,12 @@ class FrostProtocolMng(ProtocolMng):
         self._running_methods: dict[
             str, tuple[CompositeMethodNode, FrostMessage]
         ] = {}
+        # One thread at a time runs composite methods.
+        # ponytail: one lock per manager, one per context if long remote calls
+        # in a service must not delay the start of another one.
+        self._execution_lock = threading.Lock()
+        self._executing_thread: int | None = None
+        self._pending_resumes: deque[str] = deque()
         self._protocol_version = (
             protocol_version
             if protocol_version is not None
@@ -331,19 +341,20 @@ class FrostProtocolMng(ProtocolMng):
                 msg, ErrorMessages.INVALID_RESPONSE
             )
 
-        # Resume the context that sent the request: the correlation id of a
-        # remote request is the id of the context that issued it, which can be
-        # a nested one (a composite called by another composite).
-        owner = self._owner_of_context(msg.correlation_id)
-        if owner is None:
-            _logger.debug(
-                "Ignoring a response for unknown context '%s'",
-                _log_id(msg.correlation_id),
-            )
+        with self._exclusive():
+            # Resume the context that sent the request: the correlation id of a
+            # remote request is the id of the context that issued it, which can
+            # be a nested one (a composite called by another composite).
+            owner = self._owner_of_context(msg.correlation_id)
+            if owner is None:
+                _logger.debug(
+                    "Ignoring a response for unknown context '%s'",
+                    _log_id(msg.correlation_id),
+                )
+                return None
+            if owner.handle_message(msg.correlation_id, msg):
+                return self._resume_composite_method(msg.correlation_id)
             return None
-        if owner.handle_message(msg.correlation_id, msg):
-            return self._resume_composite_method(msg.correlation_id)
-        return None
 
     def handle_message(self, msg: Message) -> Message | None:
         """Handle a Frost message and resume waiting composite methods.
@@ -391,32 +402,33 @@ class FrostProtocolMng(ProtocolMng):
         if not isinstance(msg.payload, ErrorPayload):
             _logger.debug("Ignoring an error message without error payload")
             return None
-        context_id = msg.correlation_id
-        owner = self._owner_of_context(context_id)
-        if owner is None:
-            _logger.debug(
-                "Ignoring an error for unknown context '%s'",
-                _log_id(context_id),
-            )
-            return None
-        root_id = self._root_context_id(context_id)
-        try:
-            ret = owner.handle_error(context_id, msg)
-        except Exception:
-            response = self._finish_if_terminated(root_id)
-            if response is not None:
-                self._update_messages.append(response)
-            raise
-        if ret is None:
-            _logger.debug(
-                "Ignoring an error that does not answer a request of context "
-                "'%s'",
-                _log_id(context_id),
-            )
-            return None
-        if ret.messages:
-            self._update_messages.extend(ret.messages)
-        return self._finish_if_terminated(root_id)
+        with self._exclusive():
+            context_id = msg.correlation_id
+            owner = self._owner_of_context(context_id)
+            if owner is None:
+                _logger.debug(
+                    "Ignoring an error for unknown context '%s'",
+                    _log_id(context_id),
+                )
+                return None
+            root_id = self._root_context_id(context_id)
+            try:
+                ret = owner.handle_error(context_id, msg)
+            except Exception:
+                response = self._finish_if_terminated(root_id)
+                if response is not None:
+                    self._update_messages.append(response)
+                raise
+            if ret is None:
+                _logger.debug(
+                    "Ignoring an error that does not answer a request of "
+                    "context '%s'",
+                    _log_id(context_id),
+                )
+                return None
+            if ret.messages:
+                self._update_messages.extend(ret.messages)
+            return self._finish_if_terminated(root_id)
 
     def drain_update_messages(self) -> list[FrostMessage]:
         """Take all the pending update messages.
@@ -468,9 +480,70 @@ class FrostProtocolMng(ProtocolMng):
                 The new value of the variable node.
 
         """
-        response = self._resume_composite_method(subscriber)
-        if response:
-            self._update_messages.append(response)
+        with self._exclusive(blocking=False) as acquired:
+            if not acquired:
+                self._pending_resumes.append(subscriber)
+                return
+            response = self._resume_composite_method(subscriber)
+            if response:
+                self._update_messages.append(response)
+
+    @contextmanager
+    def _exclusive(self, blocking: bool = True) -> Iterator[bool]:
+        """Let one thread at a time run composite methods.
+
+        A notification must not block here: it can come from the event loop
+        that has to deliver the answer the running service is waiting for. It
+        leaves the context in `_pending_resumes` instead, and the thread that
+        holds the lock resumes it afterwards. A thread that already holds the
+        lock enters again: a service can wake another one.
+
+        Args:
+            blocking (bool):
+                False to give up if another thread holds the lock.
+
+        Yields:
+            bool:
+                True if this thread can run composite methods.
+
+        """
+        if self._executing_thread == threading.get_ident():
+            yield True
+            return
+        acquired = self._execution_lock.acquire(blocking=blocking)
+        try:
+            if acquired:
+                self._executing_thread = threading.get_ident()
+            yield acquired
+        finally:
+            if acquired:
+                self._executing_thread = None
+                self._execution_lock.release()
+            self._resume_pending()
+
+    def _resume_pending(self) -> None:
+        """Resume the contexts that other threads could not resume.
+
+        If the lock is taken, its holder calls this method after the release,
+        so no context is forgotten. A failure is logged and not raised: it
+        does not belong to the caller.
+        """
+        while self._pending_resumes and self._execution_lock.acquire(
+            blocking=False
+        ):
+            self._executing_thread = threading.get_ident()
+            try:
+                if self._pending_resumes:
+                    response = self._resume_composite_method(
+                        self._pending_resumes.popleft()
+                    )
+                    if response:
+                        self._update_messages.append(response)
+            except Exception:
+                _logger.exception("Resuming a waiting method raised")
+            finally:
+                self._executing_thread = None
+                self._execution_lock.release()
 
     def _handle_method_message(
         self, msg: FrostMessage, method_node: MethodNode
@@ -496,12 +569,21 @@ class FrostProtocolMng(ProtocolMng):
         if msg.header.msg_name != MethodMsgName.INVOKE:
             return self._create_error_message(msg, ErrorMessages.NOT_SUPPORTED)
 
-        return self._invoke_method(
-            msg,
-            method_node,
-            msg.payload.args,
-            msg.payload.kwargs,
-        )
+        if not isinstance(method_node, CompositeMethodNode):
+            return self._invoke_method(
+                msg,
+                method_node,
+                msg.payload.args,
+                msg.payload.kwargs,
+            )
+        # A change that arrives before the request is registered must wait.
+        with self._exclusive():
+            return self._invoke_method(
+                msg,
+                method_node,
+                msg.payload.args,
+                msg.payload.kwargs,
+            )
 
     def _is_version_supported(
         self, version: tuple[int, int, int] | None
