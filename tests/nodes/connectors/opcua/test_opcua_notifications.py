@@ -1,10 +1,11 @@
 """A subscription callback can use the connector that delivers it.
 
-Every wait has a deadline, and a connector that is stuck is not disconnected,
-so a regression is reported. The test server may still fail to stop afterwards.
+Every wait has a deadline, also the disconnection at the end of each test, so a
+regression is reported. The test server may still fail to stop afterwards.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from threading import Event, Thread
 import time
 from typing import Any
@@ -41,10 +42,33 @@ def add_boolean(server: Server, name: str) -> Any:
     )
 
 
-def connect(port: int) -> OpcuaConnector:
+def in_time(work: Callable[[], Any], what: str) -> None:
+    """Run ``work`` on a daemon thread. Report its error, or that it hangs."""
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            work()
+        except BaseException as error:
+            errors.append(error)
+
+    thread = Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(DEADLINE)
+    assert not thread.is_alive(), f"{what} is stuck"
+    if errors:
+        raise errors[0]
+
+
+@contextmanager
+def connect(port: int) -> Iterator[OpcuaConnector]:
+    """A connector that is disconnected however the test ends."""
     connector = OpcuaConnector(name="c", ip="127.0.0.1", port=port)
-    assert connector.connect()
-    return connector
+    try:
+        assert connector.connect()
+        yield connector
+    finally:
+        in_time(connector.disconnect, "disconnecting")
 
 
 def resource(node: Any) -> RemoteResource:
@@ -57,14 +81,10 @@ def subscribe(
     connector: OpcuaConnector, node: Any, callback: Callable[[Any, Any], None]
 ) -> None:
     """Subscribe on a daemon thread: the first notification can come first."""
-    thread = Thread(
-        target=connector.subscribe_to_node_changes,
-        args=(resource(node), callback),
-        daemon=True,
+    in_time(
+        lambda: connector.subscribe_to_node_changes(resource(node), callback),
+        "subscribing",
     )
-    thread.start()
-    thread.join(DEADLINE)
-    assert not thread.is_alive(), "subscribing is stuck"
 
 
 class TestCallbacks:
@@ -73,21 +93,21 @@ class TestCallbacks:
     ) -> None:
         server, port = start_custom_opcua_server
         node = add_boolean(server, "n_read")
-        connector = connect(port)
         seen: list[tuple[Any, Any]] = []
         done = Event()
 
-        def callback(value: Any, _other: Any) -> None:
-            seen.append((value, connector.read_node_value(resource(node))))
-            if value:
-                done.set()
+        with connect(port) as connector:
 
-        subscribe(connector, node, callback)
-        node.write_value(True)
+            def callback(value: Any, _other: Any) -> None:
+                seen.append((value, connector.read_node_value(resource(node))))
+                if value:
+                    done.set()
 
-        assert done.wait(DEADLINE), "reading from the callback is stuck"
-        assert seen[-1] == (True, True)
-        connector.disconnect()
+            subscribe(connector, node, callback)
+            node.write_value(True)
+
+            assert done.wait(DEADLINE), "reading from the callback is stuck"
+            assert seen[-1] == (True, True)
 
     def test_a_callback_that_raises_does_not_stop_the_next(
         self,
@@ -96,7 +116,6 @@ class TestCallbacks:
     ) -> None:
         server, port = start_custom_opcua_server
         node = add_boolean(server, "n_raise")
-        connector = connect(port)
         done = Event()
 
         def callback(value: Any, _other: Any) -> None:
@@ -104,11 +123,10 @@ class TestCallbacks:
                 raise RuntimeError("bug")
             done.set()
 
-        subscribe(connector, node, callback)
-        node.write_value(True)
-
-        assert done.wait(DEADLINE)
-        connector.disconnect()
+        with connect(port) as connector:
+            subscribe(connector, node, callback)
+            node.write_value(True)
+            assert done.wait(DEADLINE)
         assert "subscription callback of 'c' connector raised" in caplog.text
 
     @pytest.mark.parametrize("from_callback", [False, True])
@@ -119,28 +137,26 @@ class TestCallbacks:
     ) -> None:
         server, port = start_custom_opcua_server
         node = add_boolean(server, f"n_disconnect_{from_callback}")
-        connector = connect(port)
         entered, finished = Event(), Event()
 
-        def callback(_value: Any, _other: Any) -> None:
-            entered.set()
-            if from_callback:
-                connector.disconnect()
-            else:
-                time.sleep(0.2)
-                connector.read_node_value(resource(node))
-            finished.set()
+        with connect(port) as connector:
 
-        subscribe(connector, node, callback)
-        assert entered.wait(DEADLINE)
-        closer = Thread(target=connector.disconnect, daemon=True)
-        if not from_callback:
-            closer.start()
+            def callback(_value: Any, _other: Any) -> None:
+                entered.set()
+                if from_callback:
+                    connector.disconnect()
+                else:
+                    time.sleep(0.2)
+                    connector.read_node_value(resource(node))
+                finished.set()
 
-        assert finished.wait(DEADLINE)
-        if not from_callback:
-            closer.join(DEADLINE)
-            assert not closer.is_alive()
+            subscribe(connector, node, callback)
+            assert entered.wait(DEADLINE)
+            if not from_callback:
+                # The callback is still running, and this waits for it.
+                in_time(connector.disconnect, "disconnecting")
+
+            assert finished.wait(DEADLINE)
 
 
 SERVICE = """
@@ -205,35 +221,39 @@ class TestServiceOnARemoteMachine:
                 begin=method.nodeid.to_string(),
             )
         )
-        manager = FrostProtocolMng(data_model)
-        started = manager.handle_request(
-            FrostMessage(
-                sender="client",
-                target="unit",
-                identifier="1",
-                correlation_id="corr",
-                header=FrostHeader(
-                    type=MsgType.REQUEST,
-                    version=(1, 0, 0),
-                    namespace=MsgNamespace.METHOD,
-                    msg_name=MethodMsgName.INVOKE,
-                ),
-                payload=MethodPayload(node="/unit/service"),
+        try:
+            manager = FrostProtocolMng(data_model)
+            started = manager.handle_request(
+                FrostMessage(
+                    sender="client",
+                    target="unit",
+                    identifier="1",
+                    correlation_id="corr",
+                    header=FrostHeader(
+                        type=MsgType.REQUEST,
+                        version=(1, 0, 0),
+                        namespace=MsgNamespace.METHOD,
+                        msg_name=MethodMsgName.INVOKE,
+                    ),
+                    payload=MethodPayload(node="/unit/service"),
+                )
             )
-        )
-        assert isinstance(started, FrostMessage)
-        assert started.header.msg_name == MethodMsgName.STARTED
+            assert isinstance(started, FrostMessage)
+            assert started.header.msg_name == MethodMsgName.STARTED
 
-        busy.write_value(True)
-        time.sleep(0.3)
-        assert manager.get_update_messages() == []
-        busy.write_value(False)
+            busy.write_value(True)
+            time.sleep(0.3)
+            assert manager.get_update_messages() == []
+            busy.write_value(False)
 
-        answers: list[FrostMessage] = []
-        limit = time.monotonic() + DEADLINE
-        while not answers and time.monotonic() < limit:
-            answers = manager.drain_update_messages()
-            time.sleep(0.02)
-        assert [a.header.msg_name for a in answers] == [MethodMsgName.COMPLETED]
-        assert calls == [1]
-        data_model.close()
+            answers: list[FrostMessage] = []
+            limit = time.monotonic() + DEADLINE
+            while not answers and time.monotonic() < limit:
+                answers = manager.drain_update_messages()
+                time.sleep(0.02)
+            assert [a.header.msg_name for a in answers] == [
+                MethodMsgName.COMPLETED
+            ]
+            assert calls == [1]
+        finally:
+            in_time(data_model.close, "closing")

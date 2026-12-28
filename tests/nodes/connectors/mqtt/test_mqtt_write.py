@@ -1,6 +1,7 @@
 """The outcome of a publish, against a minimal broker on a local socket."""
 
 from collections.abc import Iterator
+from contextlib import suppress
 import socket
 import struct
 from threading import Event, Thread
@@ -48,7 +49,8 @@ class Broker:
         self._server = socket.create_server(("127.0.0.1", 0))
         self.port: int = self._server.getsockname()[1]
         self._client: socket.socket | None = None
-        Thread(target=self._run, daemon=True).start()
+        self._thread = Thread(target=self._run, daemon=True)
+        self._thread.start()
 
     def _read(self, size: int) -> bytes:
         assert self._client is not None
@@ -99,9 +101,18 @@ class Broker:
         self._client.shutdown(socket.SHUT_RDWR)
 
     def close(self) -> None:
+        """End the thread. Closing a socket does not wake who waits on it."""
+        # First the server, so that no client comes in after this.
+        for waiting in (self._server, self._client):
+            if waiting is not None:
+                # The other side may have closed it already.
+                with suppress(OSError):
+                    waiting.shutdown(socket.SHUT_RDWR)
+        self._thread.join(DEADLINE)
         self._server.close()
         if self._client is not None:
             self._client.close()
+        assert not self._thread.is_alive(), "the broker is stuck"
 
 
 @pytest.fixture

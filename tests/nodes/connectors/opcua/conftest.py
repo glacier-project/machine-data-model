@@ -42,45 +42,50 @@ def start_opcua_test_server() -> Generator[tuple[Container, int], Any, None]:
         ports={container_guest_port: None},
     )
 
-    # retrieve randomly generated port
-    container.reload()
-    container_host_port = container.ports.get(container_guest_port)[0][
-        "HostPort"
-    ]
-    assert str.isnumeric(
-        container_host_port
-    ), "container_host_port must be numeric"
-    container_host_port = int(container_host_port)
-
-    attempts = 0
-    while attempts < OPCUA_MAX_ATTEMPTS and container.status != "running":
-        attempts += 1
-        time.sleep(OPCUA_CONTAINER_RETRY_DELAY)
-        container.reload()
-        # if the container has exited, raise an error
-        if container.status == "exited":
-            raise RuntimeError(
-                "OPC UA test server container exited unexpectedly."
-            )
-    if container.status != "running":
-        raise TimeoutError("OPC UA test server container did not start")
-
-    async def check_opcua_connection() -> None:
-        private_key_path, certificate_path = await _setup_opcua_certificate()
-        await _wait_for_opcua_connection(
-            container_host_port,
-            private_key_path=private_key_path,
-            certificate_path=certificate_path,
-        )
-
-    asyncio.run(check_opcua_connection())
-    # time.sleep(2)  # wait for server to be ready
-
+    # From here on the container runs: whatever fails, it has to stop.
     try:
+        # retrieve randomly generated port
+        container.reload()
+        container_host_port = container.ports.get(container_guest_port)[0][
+            "HostPort"
+        ]
+        assert str.isnumeric(
+            container_host_port
+        ), "container_host_port must be numeric"
+        container_host_port = int(container_host_port)
+
+        attempts = 0
+        while attempts < OPCUA_MAX_ATTEMPTS and container.status != "running":
+            attempts += 1
+            time.sleep(OPCUA_CONTAINER_RETRY_DELAY)
+            container.reload()
+            # if the container has exited, raise an error
+            if container.status == "exited":
+                raise RuntimeError(
+                    "OPC UA test server container exited unexpectedly."
+                )
+        if container.status != "running":
+            raise TimeoutError("OPC UA test server container did not start")
+
+        async def check_opcua_connection() -> None:
+            (
+                private_key_path,
+                certificate_path,
+            ) = await _setup_opcua_certificate()
+            await _wait_for_opcua_connection(
+                container_host_port,
+                private_key_path=private_key_path,
+                certificate_path=certificate_path,
+            )
+
+        asyncio.run(check_opcua_connection())
+        # time.sleep(2)  # wait for server to be ready
+
         yield container, container_host_port
     finally:
-        # teardown
-        container.stop()
+        # teardown. A container that exited has removed itself.
+        with suppress(docker.errors.NotFound):
+            container.stop()
 
     return None
 
@@ -93,9 +98,9 @@ def start_custom_opcua_server() -> Generator[tuple[Server, int], Any, None]:
         await _setup_opcua_certificate()
         await _wait_for_opcua_connection(port)
 
-    asyncio.run(check_opcua_connection())
-
+    # The server already runs: an unreachable one has to stop too.
     try:
+        asyncio.run(check_opcua_connection())
         yield server, port
     finally:
         server.stop()
