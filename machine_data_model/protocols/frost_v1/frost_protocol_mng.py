@@ -79,6 +79,11 @@ _EXECUTION_ERROR_RESPONSES: dict[
         ErrorCode.UNKNOWN,
         ErrorMessages.REMOTE_ERROR,
     ),
+    # UNKNOWN, not NOT_ALLOWED: the value can have reached the machine.
+    ExecutionErrorCode.WRITE_FAILED: (
+        ErrorCode.UNKNOWN,
+        ErrorMessages.WRITE_FAILED,
+    ),
     ExecutionErrorCode.UNEXPECTED_ERROR: (
         ErrorCode.UNKNOWN,
         ErrorMessages.UNEXPECTED_ERROR,
@@ -632,7 +637,21 @@ class FrostProtocolMng(ProtocolMng):
             return self._handle_read_request(msg, variable_node)
 
         elif msg.header.msg_name == VariableMsgName.WRITE:
-            if not variable_node.write(msg.payload.value):
+            try:
+                written = variable_node.write(msg.payload.value)
+            except Exception as exp:
+                # For example a lost connection: the request must not stay
+                # unanswered. The detail goes to the log, not to the peer.
+                _logger.debug("Write request raised", exc_info=True)
+                return self._create_execution_error_message(
+                    msg,
+                    ExecutionError(
+                        ExecutionErrorCode.UNEXPECTED_ERROR,
+                        f"{type(exp).__name__}: {exp}",
+                        node=variable_node.qualified_name,
+                    ),
+                )
+            if not written:
                 error = ErrorMessages.NOT_ALLOWED
             else:
                 return self._handle_write_request(msg, variable_node)

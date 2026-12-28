@@ -664,6 +664,7 @@ class TestDataclasses:
             "timeout",
             "invalid_configuration",
             "remote_error",
+            "write_failed",
             "unexpected_error",
         }
 

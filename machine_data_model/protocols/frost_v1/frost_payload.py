@@ -245,6 +245,9 @@ class ErrorMessages(str, Enum):
             Error message for an operation that timed out.
         REMOTE_ERROR:
             Error message for an operation that failed on a remote party.
+        WRITE_FAILED:
+            Error message for an operation stopped by a write that was not
+            confirmed.
         INVALID_CONFIGURATION:
             Error message for an operation that cannot be carried out because
             the machine data model is misconfigured (a server-side fault).
@@ -270,6 +273,7 @@ class ErrorMessages(str, Enum):
     NO_DATA = "The data required by the operation is not available"
     TIMEOUT = "The operation timed out"
     REMOTE_ERROR = "The operation failed on a remote party"
+    WRITE_FAILED = "The write of a variable was not confirmed"
     INVALID_CONFIGURATION = (
         "The operation cannot be carried out: the machine data model is "
         "misconfigured"
