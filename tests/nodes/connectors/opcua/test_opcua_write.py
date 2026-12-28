@@ -6,7 +6,7 @@ connector reports is about the confirmation, not about the machine.
 
 from collections.abc import Iterator
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from asyncua import Node, ua
 from asyncua.sync import Server
@@ -92,6 +92,19 @@ def remote_level(connector: OpcuaConnector, node: Any) -> NumericalVariableNode:
     level._remote_resource = RemoteResource.from_node(level)
     level._mark_received()
     return level
+
+
+def client_node(
+    connector: OpcuaConnector, level: NumericalVariableNode
+) -> Node:
+    """Return the client node the connector uses, to patch it alone.
+
+    Patching the `Node` class would also break the server: it runs in this
+    process and writes its own clock with the same methods.
+    """
+    node = connector._get_remote_resource(level.remote_resource)
+    assert isinstance(node, Node)
+    return node
 
 
 def run_write(
@@ -187,24 +200,19 @@ class TestWriteOutcome:
             ua.VariantType.Double,
         )
         level = remote_level(connector, node)
-        sent: list[Any] = []
-        write_value = Node.write_value
+        client = client_node(connector, level)
+        write_value = AsyncMock(wraps=client.write_value)
 
-        async def counted(self: Node, value: Any, *args: Any) -> None:
-            sent.append(value.Value.Value)
-            await write_value(self, value, *args)
-
-        # The client is patched: the server accepts the value as usual.
         with (
-            patch.object(Node, "write_value", counted),
-            patch.object(Node, "get_value", side_effect=error),
+            patch.object(client, "write_value", write_value),
+            patch.object(client, "get_value", AsyncMock(side_effect=error)),
         ):
             context, after = run_write(level, 0.75)
 
         assert context.error is not None
         assert context.error.code is code
         assert failures() == [("readback", None)]
-        assert sent == [0.75]
+        assert write_value.await_count == 1
         assert after.read() == 0
         # Effect on the server: it holds the value, the cache does not.
         assert node.read_value() == 0.75
@@ -219,10 +227,13 @@ class TestWriteOutcome:
         node = add_variable(
             start_custom_opcua_server[0], "ir", ua.VariantType.Double
         )
+        level = remote_level(connector, node)
         with patch.object(
-            Node, "read_data_value", side_effect=uaerrors.BadNotReadable()
+            client_node(connector, level),
+            "read_data_value",
+            AsyncMock(side_effect=uaerrors.BadNotReadable()),
         ):
-            context, _ = run_write(remote_level(connector, node), 0.75)
+            context, _ = run_write(level, 0.75)
 
         assert context.error is not None
         assert context.error.code is ExecutionErrorCode.WRITE_FAILED
@@ -238,8 +249,13 @@ class TestWriteOutcome:
         node = add_variable(
             start_custom_opcua_server[0], "diff", ua.VariantType.Double
         )
-        with patch.object(Node, "get_value", return_value=0.6):
-            context, _ = run_write(remote_level(connector, node), 0.75)
+        level = remote_level(connector, node)
+        with patch.object(
+            client_node(connector, level),
+            "get_value",
+            AsyncMock(return_value=0.6),
+        ):
+            context, _ = run_write(level, 0.75)
 
         assert context.error is not None
         assert context.error.code is ExecutionErrorCode.WRITE_FAILED
@@ -262,11 +278,16 @@ class TestWriteOutcome:
         error = uaerrors.UaError("Failed to send request to OPC UA server")
         error.__cause__ = cause()
         expected = TimeoutError if cause is TimeoutError else ConnectionError
+        level = remote_level(connector, node)
         with (
-            patch.object(Node, "write_value", side_effect=error),
+            patch.object(
+                client_node(connector, level),
+                "write_value",
+                AsyncMock(side_effect=error),
+            ),
             pytest.raises(expected, match="writing"),
         ):
-            remote_level(connector, node).write(0.75)
+            level.write(0.75)
 
         assert failures() == [("write", None)]
 
