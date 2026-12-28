@@ -253,7 +253,7 @@ class VariableNode(DataModelNode):
                 self.qualified_name,
             )
             self._restore(snapshot)
-        elif remote and not self._write_remote(self._remote_value(snapshot)):
+        elif remote and not self._restore_remote(snapshot):
             # The restore is a second remote write and can fail too: the
             # machine keeps the new value, so does the cache.
             _logger.error(
@@ -264,6 +264,29 @@ class VariableNode(DataModelNode):
         else:
             self._restore(snapshot)
         return success
+
+    def _restore_remote(self, snapshot: Any) -> bool:
+        """Write the previous value back to the remote server, best effort.
+
+        Args:
+            snapshot (Any):
+                The snapshot captured by `_snapshot` before the update.
+
+        Returns:
+            bool:
+                True only if the connector confirmed the write. An exception
+                is logged and counts as a failure: the update was already
+                rejected, and that is what the caller must be told.
+
+        """
+        try:
+            return self._write_remote(self._remote_value(snapshot))
+        except Exception:
+            _logger.exception(
+                "Restoring '%s' on the remote server raised",
+                self.qualified_name,
+            )
+            return False
 
     @property
     def value(self) -> Any:

@@ -87,6 +87,76 @@ class VariableWriteEvent(TraceEvent):
 
 
 @dataclass
+class RemoteWriteFailureEvent(TraceEvent):
+    """Event for a remote write that was not confirmed.
+
+    Attributes:
+        variable_id (str):
+            The unique identifier of the variable being written.
+        phase (str):
+            The step that failed: "initial_read", "write" or "readback". In
+            the "readback" phase the server had already accepted the value.
+        error (str):
+            A description of the failure.
+        observed (Any):
+            The value read back from the server when it differs from the
+            written one, or None if no value was read back.
+
+    """
+
+    variable_id: str
+    phase: str
+    error: str
+    observed: Any
+
+    def __init__(
+        self,
+        variable_id: str,
+        phase: str,
+        error: str,
+        observed: Any = None,
+        source: str = "",
+        data_model_id: str = "",
+    ):
+        """Initialize a remote write failure event.
+
+        Args:
+            variable_id (str):
+                The ID of the variable being written.
+            phase (str):
+                The step that failed.
+            error (str):
+                A description of the failure.
+            observed (Any, optional):
+                The value read back from the server. Defaults to None.
+            source (str, optional):
+                The source of the event. Defaults to "".
+            data_model_id (str, optional):
+                The ID of the data model this event belongs to. Defaults to "".
+
+        """
+        super().__init__(
+            timestamp_ns=get_timestamp_ns(),
+            event_type=TraceEventType.REMOTE_WRITE_FAILURE,
+            source=source,
+            data_model_id=data_model_id,
+        )
+        self.variable_id = variable_id
+        self.phase = phase
+        self.error = error
+        self.observed = observed
+
+    def _get_details(self) -> dict[str, Any]:
+        """Get remote write failure event details."""
+        return {
+            "variable_id": self.variable_id,
+            "phase": self.phase,
+            "error": self.error,
+            "observed": self.observed,
+        }
+
+
+@dataclass
 class VariableReadEvent(TraceEvent):
     """Event for variable reads.
 
@@ -910,6 +980,43 @@ def trace_variable_write(
             success,
             source,
             data_model_id,
+        )
+    )
+
+
+def trace_remote_write_failure(
+    variable_id: str,
+    phase: str,
+    error: str,
+    observed: Any = None,
+    source: str = "",
+    data_model_id: str = "",
+) -> None:
+    """Trace a remote write that was not confirmed.
+
+    Args:
+        variable_id (str):
+            The ID of the variable being written.
+        phase (str):
+            The step that failed: "initial_read", "write" or "readback".
+        error (str):
+            A description of the failure.
+        observed (Any, optional):
+            The value read back from the server. Defaults to None.
+        source (str, optional):
+            The source of the event. Defaults to "".
+        data_model_id (str, optional):
+            The ID of the data model this event belongs to. Defaults to "".
+
+    """
+    collector = get_global_collector()
+    if not collector.should_record_event_type(
+        TraceEventType.REMOTE_WRITE_FAILURE
+    ):
+        return
+    collector.record_event(
+        RemoteWriteFailureEvent(
+            variable_id, phase, error, observed, source, data_model_id
         )
     )
 
