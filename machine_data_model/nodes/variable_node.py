@@ -428,13 +428,34 @@ class VariableNode(DataModelNode):
         self._subscription_callback = callback
 
     def notify_subscribers(self) -> None:
-        """Notify all subscribed entities about an update or change.
+        """Notify all subscribed entities about an update of this variable.
+
+        The update of a variable also updates everything below it and changes
+        the value of everything above it. The descendants are notified first,
+        then this variable, then each ancestor that is a `VariableNode`, once
+        each. Call it only when the whole update is done, so that every
+        callback sees the complete new state.
+        """
+        self._notify_descendants()
+        node: DataModelNode | None = self
+        while isinstance(node, VariableNode):
+            node._notify_local_subscribers()
+            node = node.parent
+
+    def _notify_descendants(self) -> None:
+        """Notify the subscribers of every variable below this one."""
+        # Iterate over a copy: a callback can add or remove properties.
+        for child in list(self):
+            child._notify_descendants()
+            child._notify_local_subscribers()
+
+    def _notify_local_subscribers(self) -> None:
+        """Notify the subscribers of this variable only.
 
         Iterates through all subscriptions and triggers notifications based on
         the variable's current value. When subscription criteria are met, the
         subscription callback is invoked (if set), otherwise the node
-        subscription callback is used. This process recursively propagates to
-        the parent if it is a `VariableNode`.
+        subscription callback is used.
         """
         # Get the current value of the node.
         value = self._read_internal_value()
@@ -456,10 +477,6 @@ class VariableNode(DataModelNode):
                 subscription.notify(self, value)
             else:
                 self._subscription_callback(subscription, self, value)
-
-        # If the parent is a VariableNode, notify its subscribers as well.
-        if isinstance(self.parent, VariableNode):
-            self.parent.notify_subscribers()
 
     def _read_value(self, force_remote_read: bool = False) -> Any:
         """Get the value of the variable.

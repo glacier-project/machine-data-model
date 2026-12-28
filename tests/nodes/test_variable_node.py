@@ -1,6 +1,7 @@
 from enum import Enum
 import random
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from unitsnet_py.units.length import LengthUnits
@@ -295,3 +296,65 @@ class TestVariableNode:
 
         assert len(num_var.get_subscriptions()) == 0
         assert all(unsubscriptions)
+
+
+class TestObjectNotifications:
+    """Changing a whole object notifies the properties, then the ancestors."""
+
+    def setup_method(self) -> None:
+        self.a = NumericalVariableNode(name="a", value=0)
+        self.b = NumericalVariableNode(name="b", value=0)
+        self.inner = ObjectVariableNode(
+            name="inner", properties={"a": self.a, "b": self.b}
+        )
+        self.outer = ObjectVariableNode(
+            name="outer", properties={"inner": self.inner}
+        )
+        self.top = ObjectVariableNode(
+            name="top", properties={"outer": self.outer}
+        )
+        # For each notification: the node, and the whole state it could see.
+        self.seen: list[tuple[str, Any]] = []
+        for node in (self.a, self.b, self.inner, self.outer, self.top):
+            node.subscribe(
+                VariableSubscription(
+                    "s",
+                    subscription_callback=lambda s, n, v: self.seen.append(
+                        (n.name, self.top._read_internal_value())
+                    ),
+                )
+            )
+
+    def test_each_node_is_notified_once_with_the_complete_state(self) -> None:
+        assert self.outer.write({"inner": {"a": 1, "b": 2}})
+
+        state = {"outer": {"inner": {"a": 1, "b": 2}}}
+        assert self.seen == [
+            (name, state) for name in ("a", "b", "inner", "outer", "top")
+        ]
+
+    def test_writing_a_property_does_not_notify_its_siblings(self) -> None:
+        assert self.a.write(1)
+
+        assert [name for name, _ in self.seen] == ["a", "inner", "outer", "top"]
+
+    def test_a_rejected_write_notifies_nobody(self) -> None:
+        self.outer.set_post_update_value_callback(lambda prev, curr: False)
+
+        assert not self.outer.write({"inner": {"a": 1, "b": 2}})
+
+        assert self.seen == []
+        assert self.outer.read() == {"inner": {"a": 0, "b": 0}}
+
+    def test_a_remote_change_of_the_object_notifies_the_properties(
+        self,
+    ) -> None:
+        self.inner._remote_subscription_callback({"a": 1, "b": 2}, MagicMock())
+
+        assert [name for name, _ in self.seen] == [
+            "a",
+            "b",
+            "inner",
+            "outer",
+            "top",
+        ]
