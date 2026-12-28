@@ -620,7 +620,13 @@ class OpcuaConnector(AbstractAsyncConnector):
                 f"{current_value!r} (type {current_value_type}), with value: "
                 f"{value!r}"
             )
-            await node.write_value(value, current_value_type)
+            # Send the value alone. Given a plain value, asyncua adds a source
+            # timestamp, which a server can refuse (`BadWriteNotSupported`).
+            await node.write_value(
+                asyncua.ua.DataValue(
+                    asyncua.ua.Variant(value, current_value_type)
+                )
+            )
 
             written_value = await node.get_value()
             if written_value != value:

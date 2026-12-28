@@ -1,5 +1,7 @@
 """Read failures of the OPC UA connector surface as builtin exception types.
 
+The value sent by a write is checked here too.
+
 These tests use fakes and mocks only: no OPC UA server is involved. They check
 the boundary the conditions rely on: a lost connection or a timeout is a
 `ConnectionError` / `TimeoutError`, a wrong node stays a `ValueError`.
@@ -9,6 +11,7 @@ from collections.abc import Iterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+from asyncua import ua
 from asyncua.ua import uaerrors
 import pytest
 
@@ -85,6 +88,25 @@ class TestStatusCodeTables:
     @pytest.mark.parametrize("name", ["BadNodeIdUnknown", "BadNoMatch"])
     def test_node_errors_are_not_in_the_tables(self, name: str) -> None:
         assert name not in _CONNECTION_STATUS_NAMES + _TIMEOUT_STATUS_NAMES
+
+
+class TestWrite:
+    def test_only_the_value_is_sent(self, connector: OpcuaConnector) -> None:
+        # A server can refuse a write that carries a status or a timestamp.
+        node = MagicMock()
+        node.read_data_value = AsyncMock(
+            return_value=ua.DataValue(ua.Variant(1, ua.VariantType.UInt32))
+        )
+        node.write_value = AsyncMock()
+        node.get_value = AsyncMock(return_value=5)
+        with_node(connector, node)
+
+        assert connector.write_node_value(RESOURCE, 5)
+
+        (sent,) = node.write_value.await_args.args
+        assert sent.Value == ua.Variant(5, ua.VariantType.UInt32)
+        assert sent.SourceTimestamp is None
+        assert sent.ServerTimestamp is None
 
 
 class TestReadErrors:
