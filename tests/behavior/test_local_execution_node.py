@@ -254,8 +254,7 @@ class TestLocalExecutionNode:
         parent_context_id = initial_result.return_values["@context_id"]
 
         parent_context = parent_method._get_context(parent_context_id)
-        pending_key = f"call_method_pending_{parent_context.get_pc()}"
-        child_context_id = parent_context.get_value(pending_key)
+        child_context_id = parent_context.get_node_state("pending")
 
         assert parent_context.is_active()
         assert not parent_method.is_terminated(parent_context_id)
