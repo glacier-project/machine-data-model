@@ -1,12 +1,12 @@
 import asyncio
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import logging
 import threading
 from typing import Any
 
 import aiomqtt
+from paho.mqtt.client import MQTT_ERR_CONN_LOST, MQTT_ERR_NO_CONN
 from typing_extensions import override
 
 from machine_data_model.nodes.connectors.abstract_async_connector import (
@@ -111,7 +111,6 @@ class MqttConnector(AbstractAsyncConnector):
         self._subscription_topics: dict[int, str] = {}
         self._topic_qos: dict[str, int] = {}
         self._next_subscription_id = 1
-        self._callback_executor: ThreadPoolExecutor | None = None
 
     @property
     def qos(self) -> int:
@@ -179,7 +178,6 @@ class MqttConnector(AbstractAsyncConnector):
     async def _async_disconnect(self) -> bool:
         """Asynchronously disconnects from the MQTT broker."""
         await self._cancel_listener_task()
-        self._shutdown_callback_executor()
 
         if self._client_context is None:
             self.client = None
@@ -245,7 +243,19 @@ class MqttConnector(AbstractAsyncConnector):
         resource: RemoteResource,
         value: Any,
     ) -> bool:
-        """Publish a scalar value to the node's MQTT topic."""
+        """Publish a scalar value to the node's MQTT topic.
+
+        With QoS 0 the broker never answers: True only means that the message
+        was sent.
+
+        Raises:
+            TimeoutError:
+                If the broker did not acknowledge the message in time. It may
+                have received it.
+            ConnectionError:
+                If the connection to the broker is lost.
+
+        """
         if self.client is None:
             raise RuntimeError(
                 f"Couldn't publish '{resource.path}' using '{self.name}' "
@@ -262,12 +272,25 @@ class MqttConnector(AbstractAsyncConnector):
                 qos=qos,
                 retain=retain,
             )
-        except Exception as exp:
-            _logger.error(
-                f"Failed to publish node '{resource.path}' to MQTT topic "
-                f"'{topic}'"
+        except aiomqtt.MqttError as exp:
+            self._report_write_failure(
+                resource, "write", f"{type(exp).__name__}: {exp}"
             )
-            _logger.error(exp)
+            # aiomqtt reports a missing acknowledgment as a plain `MqttError`
+            # raised while handling the builtin error.
+            if isinstance(exp.__context__, TimeoutError):
+                raise TimeoutError(
+                    f"Timed out publishing '{resource.path}' using the "
+                    f"'{self.name}' connector"
+                ) from exp
+            if isinstance(exp, aiomqtt.MqttCodeError) and exp.rc in (
+                MQTT_ERR_NO_CONN,
+                MQTT_ERR_CONN_LOST,
+            ):
+                raise ConnectionError(
+                    f"Lost the connection while publishing '{resource.path}' "
+                    f"using the '{self.name}' connector"
+                ) from exp
             return False
         return True
 
@@ -391,65 +414,37 @@ class MqttConnector(AbstractAsyncConnector):
         if not subscriptions:
             return
         if threading.current_thread() is self._event_loop_thread:
-            # The listener runs on the event loop. Dispatch callbacks on a
-            # worker thread so a callback may safely re-enter the connector
-            # (read/write) without deadlocking the loop, and wait for them to
-            # finish so delivery is observable to the caller.
-            executor = self._ensure_callback_executor()
-            future = executor.submit(
-                self._run_subscriptions, subscriptions, payload, other, True
+            self._submit_callback(
+                self._run_subscriptions, subscriptions, payload, other
             )
-            future.result()
         else:
-            self._run_subscriptions(subscriptions, payload, other, False)
+            self._run_subscriptions(subscriptions, payload, other)
 
     def _run_subscriptions(
         self,
         subscriptions: list[_MqttSubscription],
         payload: bytes,
         other: MqttSubscriptionArguments,
-        reentrant: bool,
     ) -> None:
         """Decode per subscriber and invoke each callback."""
-        if reentrant:
-            self._set_reentrant_dispatch(True)
-        try:
-            for sub in subscriptions:
-                try:
-                    value = self.deserialize_value(payload, sub.resource)
-                except Exception as exp:
-                    _logger.error(
-                        "Failed to deserialize MQTT payload for topic "
-                        f"'{sub.topic}'"
-                    )
-                    _logger.error(exp)
-                    continue
-                try:
-                    sub.callback(value, other)
-                except Exception as exp:
-                    _logger.error(
-                        "MQTT subscription callback for topic "
-                        f"'{sub.topic}' failed"
-                    )
-                    _logger.error(exp)
-        finally:
-            if reentrant:
-                self._set_reentrant_dispatch(False)
-
-    def _ensure_callback_executor(self) -> ThreadPoolExecutor:
-        """Return the single-worker executor used to dispatch callbacks."""
-        if self._callback_executor is None:
-            self._callback_executor = ThreadPoolExecutor(
-                max_workers=1,
-                thread_name_prefix=f"mqtt-callbacks-{self.name}",
-            )
-        return self._callback_executor
-
-    def _shutdown_callback_executor(self) -> None:
-        """Tear down the callback dispatch executor, if it was created."""
-        if self._callback_executor is not None:
-            self._callback_executor.shutdown(wait=False)
-            self._callback_executor = None
+        for sub in subscriptions:
+            try:
+                value = self.deserialize_value(payload, sub.resource)
+            except Exception as exp:
+                _logger.error(
+                    "Failed to deserialize MQTT payload for topic "
+                    f"'{sub.topic}'"
+                )
+                _logger.error(exp)
+                continue
+            try:
+                sub.callback(value, other)
+            except Exception as exp:
+                _logger.error(
+                    "MQTT subscription callback for topic "
+                    f"'{sub.topic}' failed"
+                )
+                _logger.error(exp)
 
     def _message_topic(self, message: Any) -> str:
         """Extract the topic string from an aiomqtt message."""

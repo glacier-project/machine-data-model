@@ -129,18 +129,23 @@ class TestCallbackDispatch:
         fake_client = FakeClient()
         connector.client = fake_client
         seen_thread: dict[str, Any] = {}
+        done = threading.Event()
+
+        def callback(_value: Any, _other: Any) -> None:
+            seen_thread["thread"] = threading.current_thread()
+            done.set()
+
         try:
             connector.subscribe_to_node_changes(
                 RemoteResource(
                     "plant/temp", MqttRemoteResourceSpec(topic="plant/temp")
                 ),
-                lambda _value, _other: seen_thread.__setitem__(
-                    "thread", threading.current_thread()
-                ),
+                callback,
             )
             # Drive the message through the listener path on the loop thread.
             connector._handle_task(_deliver(connector, "plant/temp", b"21.5"))
 
+            assert done.wait(5)
             assert seen_thread["thread"] is not connector._event_loop_thread
         finally:
             connector.disconnect()
@@ -161,6 +166,7 @@ class TestCallbackDispatch:
         fake_client = FakeClient()
         connector.client = fake_client
         result: dict[str, Any] = {}
+        done = threading.Event()
         deadlocked = False
 
         def callback(_value: Any, _other: Any) -> None:
@@ -169,6 +175,7 @@ class TestCallbackDispatch:
                     "plant/temp", MqttRemoteResourceSpec(topic="plant/temp")
                 )
             )
+            done.set()
 
         try:
             connector.subscribe_to_node_changes(
@@ -186,6 +193,7 @@ class TestCallbackDispatch:
                 future.result(timeout=5.0)
             except FutureTimeoutError:
                 deadlocked = True
+            deadlocked = deadlocked or not done.wait(5)
 
             assert not deadlocked, "reentrant read from the callback deadlocked"
             assert result.get("read") == 21.5

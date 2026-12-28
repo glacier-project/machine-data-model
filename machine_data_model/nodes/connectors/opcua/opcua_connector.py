@@ -14,13 +14,11 @@ of DataModelNodes that are specific to OPC UA.
 """
 
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 import logging
 from pathlib import Path
 import socket
-import threading
 from typing import Any
 
 import asyncua
@@ -43,8 +41,6 @@ from asyncua.ua import UaError, VariantType, uaerrors
 from asyncua.ua.ua_binary import variant_to_binary
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from typing_extensions import override
-
-from machine_data_model.tracing import trace_remote_write_failure
 
 from ..abstract_async_connector import AbstractAsyncConnector
 from ..abstract_connector import SubscriptionArguments
@@ -304,9 +300,6 @@ class OpcuaConnector(AbstractAsyncConnector):
         )
         self.security_policy: str | None = security_policy
         self.client: AsyncuaClient | None = None
-        # Runs the subscription callbacks, off the event loop.
-        self._callback_executor: ThreadPoolExecutor | None = None
-        self._callback_thread_id: int | None = None
         self.host_name: str = (
             host_name if host_name is not None else socket.gethostname()
         )
@@ -497,29 +490,6 @@ class OpcuaConnector(AbstractAsyncConnector):
             f"Connected the '{self.name}' connector to the OPC UA server"
         )
         return True
-
-    @override
-    def disconnect(self) -> bool:
-        """Stop the subscription callbacks, then disconnect from the server.
-
-        The callbacks go first, while the event loop still runs: one that is
-        reading or writing a node gets its answer instead of waiting forever.
-        Notifications that were not delivered yet are dropped.
-
-        Returns:
-            bool:
-                True if the client is disconnected from the server.
-
-        """
-        executor = self._callback_executor
-        self._callback_executor = None
-        if executor is not None:
-            # A callback that disconnects cannot wait for itself.
-            executor.shutdown(
-                wait=threading.get_ident() != self._callback_thread_id,
-                cancel_futures=True,
-            )
-        return super().disconnect()
 
     @override
     async def _async_disconnect(self) -> bool:
@@ -748,43 +718,6 @@ class OpcuaConnector(AbstractAsyncConnector):
         _logger.debug(f"Written node '{path}' with value: {value}")
         return True
 
-    def _report_write_failure(
-        self,
-        resource: RemoteResource,
-        phase: str,
-        error: str,
-        observed: Any = None,
-    ) -> None:
-        """Log and trace a write that was not confirmed.
-
-        Args:
-            resource (RemoteResource):
-                The remote variable.
-            phase (str):
-                The step that failed: "initial_read", "write" or "readback".
-            error (str):
-                A description of the failure.
-            observed (Any):
-                The value read back, if it differs from the written one.
-
-        """
-        _logger.error(
-            f"Failed to write node '{resource.path}' (phase {phase}): {error}"
-        )
-        node = resource.node
-        trace_remote_write_failure(
-            variable_id=node.id if node is not None else "",
-            phase=phase,
-            error=error,
-            observed=observed,
-            source=node.qualified_name if node is not None else resource.path,
-            data_model_id=(
-                node.data_model.name
-                if node is not None and node.data_model
-                else ""
-            ),
-        )
-
     @override
     async def _async_call_node_as_method(
         self,
@@ -889,13 +822,8 @@ class OpcuaConnector(AbstractAsyncConnector):
                 f"the '{self.name}' connector"
             )
 
-        if self._callback_executor is None:
-            # One worker: the notifications are delivered in order.
-            self._callback_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix=f"opcua-callbacks-{self.name}"
-            )
         handler = OpcUaDataChangeHandler(
-            partial(self._dispatch_change, callback)
+            partial(self._submit_callback, callback)
         )
         subscription = await self.client.create_subscription(1, handler)
         node = await self._remote_node(resource)
@@ -908,48 +836,6 @@ class OpcuaConnector(AbstractAsyncConnector):
             f"Subscription handler code: {res}"
         )
         return res
-
-    def _dispatch_change(
-        self,
-        callback: Callable[[Any, OpcuaSubscriptionArguments], None],
-        value: Any,
-        other: OpcuaSubscriptionArguments,
-    ) -> None:
-        """Hand a notification to the callback worker, without waiting for it.
-
-        It is called on the event loop. A callback can read or write a node
-        (a control flow that waits for a variable does), and the answer comes
-        through this same loop: running the callback here would block forever.
-
-        Args:
-            callback (Callable[[Any, OpcuaSubscriptionArguments], None]):
-                The callback of the subscriber.
-            value (Any):
-                The new value.
-            other (OpcuaSubscriptionArguments):
-                The details of the notification.
-
-        """
-        executor = self._callback_executor
-        if executor is None:
-            # The connector is disconnecting.
-            return
-        executor.submit(self._run_callback, callback, value, other)
-
-    def _run_callback(
-        self,
-        callback: Callable[[Any, OpcuaSubscriptionArguments], None],
-        value: Any,
-        other: OpcuaSubscriptionArguments,
-    ) -> None:
-        """Run a subscription callback on the worker, logging its failure."""
-        self._callback_thread_id = threading.get_ident()
-        try:
-            callback(value, other)
-        except Exception:
-            _logger.exception(
-                f"A subscription callback of '{self.name}' connector raised"
-            )
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary representation.

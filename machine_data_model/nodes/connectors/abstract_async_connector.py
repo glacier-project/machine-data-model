@@ -9,7 +9,7 @@ from abc import abstractmethod
 import asyncio
 from asyncio import AbstractEventLoop
 from collections.abc import Callable, Coroutine
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 import logging
 import threading
@@ -18,22 +18,14 @@ from typing import Any, TypeVar
 
 from typing_extensions import override
 
+from machine_data_model.tracing import trace_remote_write_failure
+
 from .abstract_connector import AbstractConnector, SubscriptionArguments
 from .remote_resource import RemoteResource
 
 TaskReturnType = TypeVar("TaskReturnType")
 
 _logger = logging.getLogger(__name__)
-
-
-class _ReentrantDispatchState(threading.local):
-    """Per-thread flag, ``False`` on every thread until a dispatch sets it.
-
-    It marks threads running a user callback while the connector's event loop
-    is blocked dispatching it, so re-entrant calls avoid that busy loop.
-    """
-
-    active: bool = False
 
 
 def create_event_loop_thread() -> tuple[AbstractEventLoop, Thread]:
@@ -152,7 +144,9 @@ class AbstractAsyncConnector(AbstractConnector):
 
         self._owns_event_loop = event_loop is None
         self._event_loop_thread: Thread | None = None
-        self._reentrant_local = _ReentrantDispatchState()
+        # Runs the subscription callbacks, off the event loop.
+        self._callback_executor: ThreadPoolExecutor | None = None
+        self._callback_thread_id: int | None = None
         if event_loop is None:
             self._event_loop, self._event_loop_thread = (
                 create_event_loop_thread()
@@ -169,6 +163,7 @@ class AbstractAsyncConnector(AbstractConnector):
                 True if the client is connected to the server.
         """
         self._ensure_owned_event_loop()
+        self._ensure_callback_executor()
         return self._handle_task(self._async_connect())
 
     def _ensure_owned_event_loop(self) -> None:
@@ -191,12 +186,24 @@ class AbstractAsyncConnector(AbstractConnector):
 
     @override
     def disconnect(self) -> bool:
-        """Disconnect from the remote resource.
+        """Stop the subscription callbacks, then disconnect.
+
+        The callbacks go first, while the event loop still runs: one that is
+        reading or writing a node gets its answer instead of waiting forever.
+        Notifications that were not delivered yet are dropped.
 
         Returns:
             bool:
                 True if the client is disconnected from the server.
         """
+        executor = self._callback_executor
+        self._callback_executor = None
+        if executor is not None:
+            # A callback that disconnects cannot wait for itself.
+            executor.shutdown(
+                wait=threading.get_ident() != self._callback_thread_id,
+                cancel_futures=True,
+            )
         if self._event_loop.is_closed():
             return True
         try:
@@ -394,6 +401,7 @@ class AbstractAsyncConnector(AbstractConnector):
             int:
                 Handler code which can be used to unsubscribe from new events.
         """
+        self._ensure_callback_executor()
         return self._handle_task(
             self._async_subscribe_to_node_changes(
                 resource,
@@ -456,14 +464,83 @@ class AbstractAsyncConnector(AbstractConnector):
             f"'{self.name}' connector does not support unsubscribe"
         )
 
-    def _set_reentrant_dispatch(self, active: bool) -> None:
-        """Flag the current thread as running a re-entrant callback dispatch.
+    def _ensure_callback_executor(self) -> None:
+        """Create the worker that runs the subscription callbacks."""
+        if self._callback_executor is None:
+            # One worker: the notifications are delivered in order.
+            self._callback_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix=f"callbacks-{self.name}"
+            )
 
-        While the flag is set on a thread, ``_handle_task`` calls issued from
-        that thread run on a private event loop instead of the connector's main
-        loop, which is blocked waiting for the callback to finish.
+    def _submit_callback(
+        self, callback: Callable[..., None], *args: Any
+    ) -> None:
+        """Hand a notification to the callback worker, without waiting for it.
+
+        It is called on the event loop. A callback can read or write a node
+        (a control flow that waits for a variable does), and the answer comes
+        through this same loop: running the callback here, or waiting for it,
+        would block both.
+
+        Args:
+            callback (Callable[..., None]):
+                The function to run.
+            *args (Any):
+                Its arguments.
+
         """
-        self._reentrant_local.active = active
+        executor = self._callback_executor
+        if executor is None:
+            # The connector is disconnecting.
+            return
+        executor.submit(self._run_callback, callback, *args)
+
+    def _run_callback(self, callback: Callable[..., None], *args: Any) -> None:
+        """Run a subscription callback on the worker, logging its failure."""
+        self._callback_thread_id = threading.get_ident()
+        try:
+            callback(*args)
+        except Exception:
+            _logger.exception(
+                f"A subscription callback of '{self.name}' connector raised"
+            )
+
+    def _report_write_failure(
+        self,
+        resource: RemoteResource,
+        phase: str,
+        error: str,
+        observed: Any = None,
+    ) -> None:
+        """Log and trace a write that was not confirmed.
+
+        Args:
+            resource (RemoteResource):
+                The remote variable.
+            phase (str):
+                The step that failed: "initial_read", "write" or "readback".
+            error (str):
+                A description of the failure.
+            observed (Any):
+                The value read back, if it differs from the written one.
+
+        """
+        _logger.error(
+            f"Failed to write node '{resource.path}' (phase {phase}): {error}"
+        )
+        node = resource.node
+        trace_remote_write_failure(
+            variable_id=node.id if node is not None else "",
+            phase=phase,
+            error=error,
+            observed=observed,
+            source=node.qualified_name if node is not None else resource.path,
+            data_model_id=(
+                node.data_model.name
+                if node is not None and node.data_model
+                else ""
+            ),
+        )
 
     def _handle_task(
         self,
@@ -489,13 +566,6 @@ class AbstractAsyncConnector(AbstractConnector):
                 f"Cannot run task using '{self.name}' connector: the event "
                 "loop is closed"
             )
-        if self._reentrant_local.active:
-            # The call originates from a user callback that is running while the
-            # connector's event loop is blocked dispatching it. Submitting to
-            # that loop would deadlock, so run the coroutine on a private loop.
-            if timeout is not None:
-                task = asyncio.wait_for(task, timeout)
-            return asyncio.run(task)
         _logger.debug(f"Running task {task} using '{self.name}' connector")
         res = run_coroutine_in_thread(self._event_loop, task)
         try:
