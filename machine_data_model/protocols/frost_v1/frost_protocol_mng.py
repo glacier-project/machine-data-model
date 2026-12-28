@@ -640,17 +640,7 @@ class FrostProtocolMng(ProtocolMng):
             try:
                 written = variable_node.write(msg.payload.value)
             except Exception as exp:
-                # For example a lost connection: the request must not stay
-                # unanswered. The detail goes to the log, not to the peer.
-                _logger.debug("Write request raised", exc_info=True)
-                return self._create_execution_error_message(
-                    msg,
-                    ExecutionError(
-                        ExecutionErrorCode.UNEXPECTED_ERROR,
-                        f"{type(exp).__name__}: {exp}",
-                        node=variable_node.qualified_name,
-                    ),
-                )
+                return self._answer_raised_request(msg, variable_node, exp)
             if not written:
                 error = ErrorMessages.NOT_ALLOWED
             else:
@@ -667,6 +657,37 @@ class FrostProtocolMng(ProtocolMng):
 
         return self._create_error_message(msg, error)
 
+    def _answer_raised_request(
+        self, msg: FrostMessage, variable_node: VariableNode, exp: Exception
+    ) -> FrostMessage:
+        """Answer a variable request whose operation raised.
+
+        For example the connection to the machine was lost: the request must
+        not stay unanswered. The detail goes to the log, not to the peer.
+
+        Args:
+            msg (FrostMessage):
+                The request.
+            variable_node (VariableNode):
+                The variable of the request.
+            exp (Exception):
+                The exception that was raised.
+
+        Returns:
+            FrostMessage:
+                The error response.
+
+        """
+        _logger.debug("Variable request raised", exc_info=exp)
+        return self._create_execution_error_message(
+            msg,
+            ExecutionError(
+                ExecutionErrorCode.UNEXPECTED_ERROR,
+                f"{type(exp).__name__}: {exp}",
+                node=variable_node.qualified_name,
+            ),
+        )
+
     def _handle_read_request(
         self, msg: FrostMessage, variable_node: VariableNode
     ) -> FrostMessage:
@@ -680,12 +701,16 @@ class FrostProtocolMng(ProtocolMng):
 
         Returns:
             FrostMessage:
-                A response message containing the read value.
+                A response message containing the read value, or an error
+                message if the read raised.
         """
         assert isinstance(variable_node, VariableNode)
         assert isinstance(msg.payload, VariablePayload)
 
-        value = variable_node.read()
+        try:
+            value = variable_node.read()
+        except Exception as exp:
+            return self._answer_raised_request(msg, variable_node, exp)
 
         response = self._message_builder.build_read_variable_response_message(
             target=msg.sender,
@@ -717,11 +742,25 @@ class FrostProtocolMng(ProtocolMng):
         assert isinstance(variable_node, VariableNode)
         assert isinstance(msg.payload, VariablePayload)
 
+        try:
+            value = variable_node.read()
+        except Exception:
+            # The write was confirmed, so the answer is not an error. The
+            # cache holds the written value: send it in the unit of the
+            # variable, as the remote read does.
+            _logger.warning(
+                "Reading '%s' after a confirmed write raised; answering with "
+                "the written value",
+                variable_node.qualified_name,
+                exc_info=True,
+            )
+            value = variable_node._remote_value(variable_node._snapshot())
+
         response = self._message_builder.build_write_variable_response_message(
             target=msg.sender,
             node=msg.payload.node,
             correlation_id=msg.correlation_id,
-            value=variable_node.read(),
+            value=value,
         )
 
         return self._trace_and_return_response(
