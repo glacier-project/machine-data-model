@@ -37,6 +37,7 @@ class TraceEventType(Enum):
 
     VARIABLE_WRITE = "variable_write"
     VARIABLE_READ = "variable_read"
+    REMOTE_WRITE_FAILURE = "remote_write_failure"
     METHOD_START = "method_start"
     METHOD_END = "method_end"
     WAIT_START = "wait_start"
@@ -165,6 +166,7 @@ class TraceCollector:
             TraceEventType.MESSAGE_RECEIVE: TraceLevel.COMMUNICATION,
             TraceEventType.WAIT_START: TraceLevel.COMMUNICATION,
             TraceEventType.WAIT_END: TraceLevel.COMMUNICATION,
+            TraceEventType.REMOTE_WRITE_FAILURE: TraceLevel.COMMUNICATION,
             TraceEventType.SUBSCRIBE: TraceLevel.COMMUNICATION,
             TraceEventType.UNSUBSCRIBE: TraceLevel.COMMUNICATION,
             TraceEventType.NOTIFICATION: TraceLevel.COMMUNICATION,

@@ -82,6 +82,9 @@ class ExecutionErrorCode(str, Enum):
             The model is not configured correctly for the requested operation.
         REMOTE_ERROR:
             A remote party reported an error. Reserved, not produced yet.
+        WRITE_FAILED:
+            The write of a variable was not confirmed. It does not tell who
+            refused it, nor whether a remote party already holds the value.
         UNEXPECTED_ERROR:
             A node raised an exception that is not part of its contract.
 
@@ -92,6 +95,7 @@ class ExecutionErrorCode(str, Enum):
     TIMEOUT = "timeout"
     INVALID_CONFIGURATION = "invalid_configuration"
     REMOTE_ERROR = "remote_error"
+    WRITE_FAILED = "write_failed"
     UNEXPECTED_ERROR = "unexpected_error"
 
 

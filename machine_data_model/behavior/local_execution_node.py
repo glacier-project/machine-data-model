@@ -373,26 +373,40 @@ class WriteVariableNode(LocalExecutionNode):
 
         Returns:
             ExecutionNodeResult:
-                An ExecutionNodeResult indicating success.
+                An ExecutionNodeResult indicating success, or a failure with
+                code `WRITE_FAILED` if the write was not confirmed.
 
         """
         ref_variable = self._get_ref_node(context)
         assert isinstance(ref_variable, VariableNode)
 
-        # Trace the control flow step.
-        trace_control_flow_step(
-            node_id=self.node,
-            node_type=type(self).__name__,
-            execution_result=True,
-            program_counter=context.get_pc(),
-            source=context.id(),
-            data_model_id=(
-                ref_variable.data_model.name if ref_variable.data_model else ""
-            ),
-        )
-
-        value = resolve_value(self._value, context)
-        ref_variable.write(value)
+        written = False
+        try:
+            value = resolve_value(self._value, context)
+            written = ref_variable.write(value)
+        finally:
+            # Trace the control flow step once its outcome is known, also when
+            # the write raises.
+            trace_control_flow_step(
+                node_id=self.node,
+                node_type=type(self).__name__,
+                execution_result=written,
+                program_counter=context.get_pc(),
+                source=context.id(),
+                data_model_id=(
+                    ref_variable.data_model.name
+                    if ref_variable.data_model
+                    else ""
+                ),
+            )
+        if not written:
+            return execution_error(
+                ExecutionError(
+                    ExecutionErrorCode.WRITE_FAILED,
+                    f"write of '{ref_variable.qualified_name}' not confirmed",
+                    node=ref_variable.qualified_name,
+                )
+            )
         return execution_success()
 
     def __eq__(self, other: object) -> bool:

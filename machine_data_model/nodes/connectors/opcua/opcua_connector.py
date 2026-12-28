@@ -37,8 +37,11 @@ from asyncua.crypto.validator import (
     CertificateValidatorOptions,
 )
 from asyncua.ua import UaError, VariantType, uaerrors
+from asyncua.ua.ua_binary import variant_to_binary
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from typing_extensions import override
+
+from machine_data_model.tracing import trace_remote_write_failure
 
 from ..abstract_async_connector import AbstractAsyncConnector
 from ..abstract_connector import SubscriptionArguments
@@ -97,7 +100,7 @@ _TIMEOUT_STATUS_ERRORS = _status_codes(_TIMEOUT_STATUS_NAMES)
 
 
 def _connection_failure(
-    exp: UaError, path: str, name: str | None
+    exp: UaError, path: str, name: str | None, action: str = "reading"
 ) -> OSError | None:
     """Translate an OPC UA error that means "unreachable" into a builtin one.
 
@@ -111,6 +114,8 @@ def _connection_failure(
             The path of the node.
         name (str | None):
             The name of the connector.
+        action (str):
+            What the connector was doing, for the message.
 
     Returns:
         OSError | None:
@@ -118,14 +123,20 @@ def _connection_failure(
             not about the connection.
 
     """
-    if isinstance(exp, _TIMEOUT_STATUS_ERRORS):
+    # asyncua reports a request that got no answer as a plain `UaError` whose
+    # cause is the builtin error.
+    if isinstance(exp, _TIMEOUT_STATUS_ERRORS) or isinstance(
+        exp.__cause__, TimeoutError
+    ):
         return TimeoutError(
-            f"Timed out reading '{path}' using the '{name}' connector"
+            f"Timed out {action} '{path}' using the '{name}' connector"
         )
-    if isinstance(exp, _CONNECTION_STATUS_ERRORS):
+    if isinstance(exp, _CONNECTION_STATUS_ERRORS) or isinstance(
+        exp.__cause__, ConnectionError
+    ):
         return ConnectionError(
-            f"Lost the connection while reading '{path}' using the '{name}' "
-            "connector"
+            f"Lost the connection while {action} '{path}' using the "
+            f"'{name}' connector"
         )
     return None
 
@@ -137,6 +148,39 @@ class OpcuaSubscriptionArguments(SubscriptionArguments):
     node: asyncua.Node
     value: Any
     notification: DataChangeNotif
+
+
+def _same_value(written: Any, read: Any, variant_type: VariantType) -> bool:
+    """Tell whether a value read back is the one that was written.
+
+    The server holds the value in the type of the node, which can be less
+    precise than a Python value: 0.1 written to a Float is read back as
+    0.10000000149011612. Two values are the same if they are encoded the same
+    way in that type.
+
+    Args:
+        written (Any):
+            The value given to the connector.
+        read (Any):
+            The value read back from the server.
+        variant_type (VariantType):
+            The type of the node.
+
+    Returns:
+        bool:
+            True if the values are the same in the type of the node.
+
+    """
+    if read == written:
+        return True
+    try:
+        return bool(
+            variant_to_binary(asyncua.ua.Variant(read, variant_type))
+            == variant_to_binary(asyncua.ua.Variant(written, variant_type))
+        )
+    except Exception:
+        # The value read back does not even fit the type that was written.
+        return False
 
 
 def _security_policy_string_to_asyncua_policy(
@@ -600,7 +644,30 @@ class OpcuaConnector(AbstractAsyncConnector):
         resource: RemoteResource,
         value: Any,
     ) -> bool:
-        """Asynchronously write the value to the OPC UA server."""
+        """Asynchronously write the value to the OPC UA server.
+
+        The value is sent once and then read back. False means that the write
+        was not confirmed, not that the server kept the old value: it can have
+        accepted the value and failed the read back. The failed phase is
+        logged and traced.
+
+        Args:
+            resource (RemoteResource):
+                The remote variable.
+            value (Any):
+                The value to write.
+
+        Returns:
+            bool:
+                True only if the value read back is the written one.
+
+        Raises:
+            ConnectionError:
+                If the connection was lost. The outcome is unknown.
+            TimeoutError:
+                If the server did not answer in time. The outcome is unknown.
+
+        """
         path = resource.path
         if self.client is None:
             raise RuntimeError(
@@ -609,10 +676,9 @@ class OpcuaConnector(AbstractAsyncConnector):
             )
 
         _logger.debug(f"Writing node '{path}' with value: {value}")
-        node = await self._remote_node(resource)
-
-        success = True
+        phase = "initial_read"
         try:
+            node = await self._remote_node(resource)
             current_value = await node.read_data_value()
             current_value_type = current_value.Value.VariantType
             _logger.debug(
@@ -620,6 +686,7 @@ class OpcuaConnector(AbstractAsyncConnector):
                 f"{current_value!r} (type {current_value_type}), with value: "
                 f"{value!r}"
             )
+            phase = "write"
             # Send the value alone. Given a plain value, asyncua adds a source
             # timestamp, which a server can refuse (`BadWriteNotSupported`).
             await node.write_value(
@@ -627,24 +694,67 @@ class OpcuaConnector(AbstractAsyncConnector):
                     asyncua.ua.Variant(value, current_value_type)
                 )
             )
-
+            phase = "readback"
             written_value = await node.get_value()
-            if written_value != value:
-                _logger.error(
-                    f"Write verification failed for node '{path}': "
-                    f"expected {value!r}, but got {written_value!r}"
-                )
-                success = False
-        except UaError as exp:
-            _logger.error(
-                f"Failed to write node '{path}': {type(exp).__name__}: {exp}"
+        except Exception as exp:
+            self._report_write_failure(
+                resource, phase, f"{type(exp).__name__}: {exp}"
             )
-            success = False
+            if not isinstance(exp, UaError):
+                raise
+            failure = _connection_failure(exp, path, self.name, "writing")
+            if failure is not None:
+                raise failure from exp
+            return False
 
-        _logger.debug(
-            f"Written node '{path}' with value: {value}, success: {success}"
+        if not _same_value(value, written_value, current_value_type):
+            self._report_write_failure(
+                resource,
+                phase,
+                f"expected {value!r}, but got {written_value!r}",
+                observed=written_value,
+            )
+            return False
+
+        _logger.debug(f"Written node '{path}' with value: {value}")
+        return True
+
+    def _report_write_failure(
+        self,
+        resource: RemoteResource,
+        phase: str,
+        error: str,
+        observed: Any = None,
+    ) -> None:
+        """Log and trace a write that was not confirmed.
+
+        Args:
+            resource (RemoteResource):
+                The remote variable.
+            phase (str):
+                The step that failed: "initial_read", "write" or "readback".
+            error (str):
+                A description of the failure.
+            observed (Any):
+                The value read back, if it differs from the written one.
+
+        """
+        _logger.error(
+            f"Failed to write node '{resource.path}' (phase {phase}): {error}"
         )
-        return success
+        node = resource.node
+        trace_remote_write_failure(
+            variable_id=node.id if node is not None else "",
+            phase=phase,
+            error=error,
+            observed=observed,
+            source=node.qualified_name if node is not None else resource.path,
+            data_model_id=(
+                node.data_model.name
+                if node is not None and node.data_model
+                else ""
+            ),
+        )
 
     @override
     async def _async_call_node_as_method(
