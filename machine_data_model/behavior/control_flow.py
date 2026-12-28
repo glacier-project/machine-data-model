@@ -38,6 +38,14 @@ _logger = logging.getLogger(__name__)
 _MAX_EXCEPTION_TEXT = 256
 
 
+def _size(nodes: Sequence[ControlFlowNode]) -> int:
+    """Count the nodes of a block, those inside the branches included."""
+    return sum(
+        1 + sum(_size(branch) for branch in node.branches() or ())
+        for node in nodes
+    )
+
+
 class ControlFlow:
     """Control flow graph for specifying dynamic behavior inside the data model.
 
@@ -53,7 +61,7 @@ class ControlFlow:
 
     """
 
-    _nodes: Sequence[ControlFlowNode]
+    _nodes: list[ControlFlowNode]
     _composite_method_node: "CompositeMethodNode | None"
 
     # Default of the `strict` argument. Production code keeps False; the test
@@ -81,7 +89,12 @@ class ControlFlow:
                 result. If None, `ControlFlow.default_strict` is used.
 
         """
-        self._nodes = nodes if nodes is not None else []
+        self._blocks = nodes if nodes is not None else []
+        self._nodes: list[ControlFlowNode] = []
+        # For each node, the position that follows it: if it completes, and if
+        # it is a decision that chose its second branch.
+        self._next: list[tuple[int, int]] = []
+        self._link(self._blocks, _size(self._blocks))
         self._composite_method_node = composite_method_node
         self._strict = strict
 
@@ -89,6 +102,35 @@ class ControlFlow:
         for node in self._nodes:
             if node._parent_cfg is None:
                 node._parent_cfg = self
+
+    def _link(self, nodes: Sequence[ControlFlowNode], after: int) -> None:
+        """Lay out a block of nodes and compute what follows each of them.
+
+        A decision is followed by its first branch, then by the second one.
+        Every successor is further ahead, so an execution always ends.
+
+        Args:
+            nodes (Sequence[ControlFlowNode]):
+                The nodes of the block, in order.
+            after (int):
+                The position to continue from at the end of the block.
+
+        """
+        for index, node in enumerate(nodes):
+            pc = len(self._nodes)
+            is_last = index == len(nodes) - 1
+            follow = after if is_last else pc + _size([node])
+            self._nodes.append(node)
+            branches = node.branches()
+            if branches is None:
+                self._next.append((follow, follow))
+                continue
+            first, second = branches
+            self._next.append(
+                (pc + 1, pc + 1 + _size(first) if second else follow)
+            )
+            self._link(first, follow)
+            self._link(second, follow)
 
     @property
     def strict(self) -> bool:
@@ -113,7 +155,10 @@ class ControlFlow:
         self._strict = value
 
     def nodes(self) -> Sequence[ControlFlowNode]:
-        """Get the list of control flow nodes in the control flow graph.
+        """Get every control flow node, those inside the branches included.
+
+        The program counter is a position in this list. In a graph without
+        decisions it is the list given at construction.
 
         Returns:
             Sequence[ControlFlowNode]:
@@ -121,6 +166,16 @@ class ControlFlow:
 
         """
         return self._nodes
+
+    def blocks(self) -> Sequence[ControlFlowNode]:
+        """Get the top level nodes, the structure the graph was built from.
+
+        Returns:
+            Sequence[ControlFlowNode]:
+                The nodes that are not inside a branch.
+
+        """
+        return self._blocks
 
     @property
     def composite_method_node(self) -> "CompositeMethodNode | None":
@@ -301,7 +356,7 @@ class ControlFlow:
                     data_model_id=data_model_id,
                 )
                 return messages
-            pc += 1
+            pc = self._next[pc][result.take_else]
             context.set_pc(pc)
 
         context.deactivate()
@@ -336,11 +391,4 @@ class ControlFlow:
         if not isinstance(other, ControlFlow):
             return False
 
-        if len(self._nodes) != len(other._nodes):
-            return False
-
-        for i, node in enumerate(self._nodes):
-            if node != other._nodes[i]:
-                return False
-
-        return True
+        return list(self._blocks) == list(other._blocks)

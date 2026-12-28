@@ -13,6 +13,8 @@ from machine_data_model.behavior.execution_error import ExecutionError
 from machine_data_model.protocols.frost_v1.frost_message import FrostMessage
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from machine_data_model.behavior.control_flow import ControlFlow
 
 
@@ -47,16 +49,20 @@ class ExecutionNodeResult:
         error (ExecutionError | None):
             The reason of the failure, set if and only if the status is
             `NodeStatus.FAILURE`.
+        take_else (bool):
+            True if a decision node completed and chose its second branch.
 
     """
 
     messages: list[FrostMessage]
+    take_else: bool
 
     def __init__(
         self,
         success_or_status: bool | NodeStatus,
         messages: list[FrostMessage] | None = None,
         error: ExecutionError | None = None,
+        take_else: bool = False,
     ):
         """Initialize an ExecutionNodeResult instance.
 
@@ -69,6 +75,8 @@ class ExecutionNodeResult:
             error (ExecutionError | None):
                 The reason of the failure. Required for `FAILURE`, not allowed
                 otherwise.
+            take_else (bool):
+                True if a decision node chose its second branch.
 
         Raises:
             ValueError:
@@ -89,6 +97,7 @@ class ExecutionNodeResult:
         self._status = status
         self.messages = messages if messages is not None else []
         self._error = error
+        self.take_else = take_else
 
     @property
     def status(self) -> NodeStatus:
@@ -270,6 +279,19 @@ class ControlFlowNode(ABC):
         if self._parent_cfg:
             return self._parent_cfg.get_composite_method_id()
         return self.node
+
+    def branches(
+        self,
+    ) -> "tuple[Sequence[ControlFlowNode], Sequence[ControlFlowNode]] | None":
+        """Return the two branches of a decision node.
+
+        Returns:
+            tuple[Sequence[ControlFlowNode], Sequence[ControlFlowNode]] | None:
+                The nodes to run if the guard holds and those to run if it does
+                not, or None if the node is not a decision.
+
+        """
+        return None
 
     def release(self, context: ExecutionContext) -> list[FrostMessage]:
         """Release what this node owns in the context.

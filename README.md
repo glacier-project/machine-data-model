@@ -248,6 +248,40 @@ post-callbacks.
 These callbacks enable operations to be executed **before** or **after** the method invocation,
 allowing for user-defined interactions with the data model.
 
+#### Choosing between two branches
+
+An `IfNode` in the CFG of a composite method evaluates a condition and runs one
+of two branches. `else` is optional. After the branch, the CFG continues with
+the next node. A branch can hold any CFG node, another `IfNode` included.
+
+```yaml
+cfg:
+  - !!IfNode
+    condition:
+      variable: "/unit/level"
+      operator: "<"
+      rhs: 0.5
+    then:
+      - !!WriteVariableNode
+        variable: "/unit/level"
+        value: 0.75
+    else:
+      - !!WriteVariableNode
+        variable: "/unit/level"
+        value: 0.25
+```
+
+- The condition is evaluated once, when the node is reached. A wait inside a
+  branch resumes in that branch, even if the condition changed in the meantime.
+- Like `requires`, it uses the cached value of the variable. For a remote
+  variable this is the last value received, which can be old if the connection
+  was lost.
+- A condition without an answer does not run `else`. The method fails with
+  `NO_DATA` if the variable never received a value or cannot be compared, and
+  with `INVALID_CONFIGURATION` if the condition itself is wrong.
+
+A complete model is in `examples/if_else/if_else.yml`.
+
 #### Requires (preconditions)
 
 Every method node (`MethodNode`, `AsyncMethodNode`, `CompositeMethodNode`) can

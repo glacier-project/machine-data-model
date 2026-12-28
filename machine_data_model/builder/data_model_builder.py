@@ -13,6 +13,7 @@ import yaml
 from machine_data_model.behavior.condition import Condition
 from machine_data_model.behavior.control_flow import ControlFlow
 from machine_data_model.behavior.control_flow_node import ControlFlowNode
+from machine_data_model.behavior.if_node import IfNode
 from machine_data_model.behavior.local_execution_node import (
     CallMethodNode,
     ReadVariableNode,
@@ -84,7 +85,50 @@ def _build_kwargs(
     return kwargs
 
 
-_REQUIRES_KEYS = ("variable", "operator", "rhs")
+_CONDITION_KEYS = ("variable", "operator", "rhs")
+
+
+def _build_condition(item: Any, where: str) -> Condition:
+    """Build a condition from a mapping.
+
+    Args:
+        item (Any):
+            A mapping with exactly the keys `variable`, `operator` and `rhs`.
+        where (str):
+            The name of the field, for the messages.
+
+    Returns:
+        Condition:
+            The condition.
+
+    Raises:
+        ValueError:
+            If the item is not a mapping, a key is unknown or missing, the
+            variable is not a string or the operator is not valid.
+
+    """
+    if not isinstance(item, dict):
+        raise ValueError(
+            f"{where} must be a mapping with the keys "
+            f"{', '.join(_CONDITION_KEYS)}, got {type(item).__name__}"
+        )
+    try:
+        kwargs = _build_kwargs(item, dict.fromkeys(_CONDITION_KEYS))
+        missing = [key for key in _CONDITION_KEYS if key not in item]
+        if missing:
+            raise ValueError(
+                f"Missing keys: {', '.join(missing)}. "
+                f"Required keys: {', '.join(_CONDITION_KEYS)}"
+            )
+        if not isinstance(kwargs["variable"], str):
+            raise ValueError("'variable' must be a string")
+        return Condition(
+            variable=kwargs["variable"],
+            operator=get_condition_operator(str(kwargs["operator"])),
+            rhs=kwargs["rhs"],
+        )
+    except ValueError as exp:
+        raise ValueError(f"{where}: {exp}") from exp
 
 
 def _build_requires(value: Any) -> tuple[Condition, ...]:
@@ -113,33 +157,10 @@ def _build_requires(value: Any) -> tuple[Condition, ...]:
             f"'requires' must be a list of conditions, got "
             f"{type(value).__name__}"
         )
-    conditions: list[Condition] = []
-    for index, item in enumerate(value):
-        if not isinstance(item, dict):
-            raise ValueError(
-                f"requires[{index}] must be a mapping with the keys "
-                f"{', '.join(_REQUIRES_KEYS)}, got {type(item).__name__}"
-            )
-        try:
-            kwargs = _build_kwargs(item, dict.fromkeys(_REQUIRES_KEYS))
-            missing = [key for key in _REQUIRES_KEYS if key not in item]
-            if missing:
-                raise ValueError(
-                    f"Missing keys: {', '.join(missing)}. "
-                    f"Required keys: {', '.join(_REQUIRES_KEYS)}"
-                )
-            if not isinstance(kwargs["variable"], str):
-                raise ValueError("'variable' must be a string")
-            conditions.append(
-                Condition(
-                    variable=kwargs["variable"],
-                    operator=get_condition_operator(str(kwargs["operator"])),
-                    rhs=kwargs["rhs"],
-                )
-            )
-        except ValueError as exp:
-            raise ValueError(f"requires[{index}]: {exp}") from exp
-    return tuple(conditions)
+    return tuple(
+        _build_condition(item, f"requires[{index}]")
+        for index, item in enumerate(value)
+    )
 
 
 def _get_folder(loader: yaml.SafeLoader, node: yaml.MappingNode) -> FolderNode:
@@ -458,6 +479,41 @@ def _get_wait_node(
     )
 
 
+def _get_if_node(
+    loader: yaml.SafeLoader, node: yaml.MappingNode
+) -> ControlFlowNode:
+    """Construct a decision node from a yaml node.
+
+    Args:
+        loader:
+            The yaml loader.
+        node:
+            The yaml node.
+
+    Returns:
+        ControlFlowNode:
+            The constructed decision node.
+
+    Raises:
+        ValueError:
+            If the condition or a branch is missing or malformed.
+
+    """
+    data = loader.construct_mapping(node, deep=True)
+    kwargs = _build_kwargs(data, {"condition": None, "then": None, "else": []})
+    for branch in ("then", "else"):
+        if not isinstance(kwargs[branch], list):
+            raise ValueError(
+                f"'{branch}' of an IfNode must be a list of nodes, got "
+                f"{type(kwargs[branch]).__name__}"
+            )
+    return IfNode(
+        condition=_build_condition(kwargs["condition"], "condition"),
+        then_nodes=kwargs["then"],
+        else_nodes=kwargs["else"],
+    )
+
+
 def _get_call_method_node(
     loader: yaml.SafeLoader, node: yaml.MappingNode
 ) -> ControlFlowNode:
@@ -769,6 +825,7 @@ def _register_yaml_constructors() -> None:
         ReadVariableNode: _get_read_variable_node,
         WriteVariableNode: _get_write_variable_node,
         WaitConditionNode: _get_wait_node,
+        IfNode: _get_if_node,
         CallMethodNode: _get_call_method_node,
         CallRemoteMethodNode: _get_call_remote_method_node,
         ReadRemoteVariableNode: _get_read_remote_variable_node,

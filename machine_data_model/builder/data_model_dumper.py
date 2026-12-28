@@ -10,7 +10,9 @@ from typing import Any
 
 import yaml
 
+from machine_data_model.behavior.condition import Condition
 from machine_data_model.behavior.control_flow import ControlFlow
+from machine_data_model.behavior.if_node import IfNode
 from machine_data_model.behavior.local_execution_node import (
     CallMethodNode,
     ReadVariableNode,
@@ -340,6 +342,15 @@ def _object_node_representer(
     )
 
 
+def _get_condition_data(condition: Condition) -> dict[str, Any]:
+    """Get a condition as a plain mapping, the operator as its text."""
+    return {
+        "variable": condition.variable,
+        "operator": condition.operator.value,
+        "rhs": condition.rhs,
+    }
+
+
 def _get_requires_data(node: Any) -> list[dict[str, Any]]:
     """Get the `requires` of a method node as plain mappings.
 
@@ -352,14 +363,7 @@ def _get_requires_data(node: Any) -> list[dict[str, Any]]:
             One mapping with the keys `variable`, `operator` and `rhs` per
             condition, the operator as its text (for example "==").
     """
-    return [
-        {
-            "variable": condition.variable,
-            "operator": condition.operator.value,
-            "rhs": condition.rhs,
-        }
-        for condition in node.requires
-    ]
+    return [_get_condition_data(condition) for condition in node.requires]
 
 
 def _get_method_node_common_fields(node: Any) -> dict[str, Any]:
@@ -477,7 +481,7 @@ def _control_flow_graph_representer(
     """
     return dumper.represent_sequence(
         yaml.BaseDumper.DEFAULT_SEQUENCE_TAG,
-        node.nodes(),
+        node.blocks(),
     )
 
 
@@ -549,6 +553,31 @@ def _wait_condition_node_representer(
             "rhs": node.rhs,
         },
     )
+
+
+def _if_node_representer(
+    dumper: yaml.Dumper, node: IfNode
+) -> yaml.nodes.MappingNode:
+    """Represent an IfNode as a YAML mapping node.
+
+    Args:
+        dumper (yaml.Dumper):
+            The YAML dumper instance.
+        node (IfNode):
+            The IfNode instance to represent.
+
+    Returns:
+        yaml.nodes.MappingNode:
+            A YAML mapping node representing the IfNode.
+
+    """
+    fields: dict[str, Any] = {
+        "condition": _get_condition_data(node.condition),
+        "then": list(node.then_nodes),
+    }
+    if node.else_nodes:
+        fields["else"] = list(node.else_nodes)
+    return dumper.represent_mapping("tag:yaml.org,2002:IfNode", fields)
 
 
 def _call_method_node_representer(
@@ -706,6 +735,7 @@ def _register_representers() -> None:
         ReadVariableNode: _read_variable_node_representer,
         WriteVariableNode: _write_variable_node_representer,
         WaitConditionNode: _wait_condition_node_representer,
+        IfNode: _if_node_representer,
         CallMethodNode: _call_method_node_representer,
         CallRemoteMethodNode: _call_remote_method_node_representer,
         ReadRemoteVariableNode: _read_remote_variable_node_representer,

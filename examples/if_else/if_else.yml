@@ -1,0 +1,34 @@
+# A service that chooses what to write. "regulate" raises a low level and lowers
+# a high one, then it counts the run whatever it chose.
+name: "unit"
+description: "A machine with a level between 0 and 1"
+root:
+  !!FolderNode
+    name: "unit"
+    description: "The machine"
+    children:
+      - !!NumericalVariableNode
+        name: "level"
+        description: "The level"
+        initial_value: 0.4
+      - !!NumericalVariableNode
+        name: "runs"
+        description: "1 once regulate has run"
+        initial_value: 0
+      - !!CompositeMethodNode
+        name: "regulate"
+        description: "Moves the level towards the middle"
+        cfg:
+          - !!IfNode
+            condition: {variable: "/unit/level", operator: "<", rhs: 0.5}
+            then:
+              - !!WriteVariableNode
+                variable: "/unit/level"
+                value: 0.75
+            else:
+              - !!WriteVariableNode
+                variable: "/unit/level"
+                value: 0.25
+          - !!WriteVariableNode
+            variable: "/unit/runs"
+            value: 1
