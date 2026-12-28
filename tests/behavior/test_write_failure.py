@@ -5,6 +5,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from unitsnet_py import TemperatureUnits
 
 from machine_data_model.behavior.control_flow import ControlFlow
 from machine_data_model.behavior.execution_context import (
@@ -22,6 +23,7 @@ from machine_data_model.data_model import DataModel
 from machine_data_model.nodes.composite_method.composite_method_node import (
     CompositeMethodNode,
 )
+from machine_data_model.nodes.connectors.remote_resource import RemoteResource
 from machine_data_model.nodes.subscription.variable_subscription import (
     VariableSubscription,
 )
@@ -277,15 +279,24 @@ class TestCallers:
         )
 
 
-class TestFrostWriteRequest:
-    def test_a_write_that_raises_is_answered(self) -> None:
+class TestFrostVariableRequest:
+    """A request is answered even if the machine cannot be reached."""
+
+    def ask(
+        self, name: VariableMsgName, connector: MagicMock, unit: Any = None
+    ) -> FrostMessage:
         model = DataModel(name="dm")
-        level, connector = remote_variable(True, 0.5)
-        connector.write_node_value.side_effect = ConnectionError("secret host")
+        level = NumericalVariableNode(
+            id="v",
+            name="v",
+            value=1,
+            **({} if unit is None else {"measure_unit": unit}),
+            connector_name="c",
+        )
+        level._remote_resource = RemoteResource("ns=1")
         model.root.add_child(level)
         model._register_nodes(model.root)
         level.set_connector(connector)
-
         answer = FrostProtocolMng(model).handle_request(
             FrostMessage(
                 sender="client",
@@ -296,15 +307,48 @@ class TestFrostWriteRequest:
                     type=MsgType.REQUEST,
                     version=(1, 0, 0),
                     namespace=MsgNamespace.VARIABLE,
-                    msg_name=VariableMsgName.WRITE,
+                    msg_name=name,
                 ),
-                payload=VariablePayload(node="v", value=0.75),
+                payload=VariablePayload(node="v", value=25),
             )
         )
-
         assert isinstance(answer, FrostMessage)
+        assert answer.correlation_id == "corr"
+        return answer
+
+    @pytest.mark.parametrize(
+        ("name", "operation"),
+        [
+            (VariableMsgName.WRITE, "write_node_value"),
+            (VariableMsgName.READ, "read_node_value"),
+        ],
+    )
+    def test_an_operation_that_raises_is_an_error(
+        self, name: VariableMsgName, operation: str
+    ) -> None:
+        connector = MagicMock()
+        getattr(connector, operation).side_effect = ConnectionError("host")
+
+        answer = self.ask(name, connector)
+
         assert isinstance(answer.payload, ErrorPayload)
+        # The detail of the exception is not sent.
         assert (
             answer.payload.error_message == ErrorMessages.UNEXPECTED_ERROR.value
         )
+        assert getattr(connector, operation).call_count == 1
+
+    @pytest.mark.parametrize("unit", [None, TemperatureUnits.DegreeCelsius])
+    def test_a_confirmed_write_is_a_success_if_the_next_read_raises(
+        self, unit: Any
+    ) -> None:
+        connector = MagicMock()
+        connector.write_node_value.return_value = True
+        connector.read_node_value.side_effect = ConnectionError("host")
+
+        answer = self.ask(VariableMsgName.WRITE, connector, unit)
+
+        assert isinstance(answer.payload, VariablePayload)
+        # In the unit of the variable, not in the base unit of the cache.
+        assert answer.payload.value == pytest.approx(25)
         assert connector.write_node_value.call_count == 1
