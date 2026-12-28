@@ -272,7 +272,7 @@ successors=None)`; `on_unmet: OnUnmet | None`, `OnUnmet(str, Enum)` =
      subscription (same keys pattern as `WaitConditionNode`), return RUNNING.
 3. On a later resume the same node re-attempts at the same pc. On success the
    subscriptions and keys are removed (same cleanup as the wait branch).
-4. Deadline: first `wait` stores `call_method_deadline_<pc>` (a
+4. Deadline: first `wait` stores `deadline` in the node state (a
    `time.monotonic()` value: contexts are never serialized across processes,
    so the monotonic clock is safe and clock changes do not move it; decision 3
    of the phase 5 split); each re-execution first tries the call again (one
@@ -785,10 +785,10 @@ Files / changes:
 1. `behavior/local_execution_node.py`: `OnUnmet` enum; `CallMethodNode` new
    arguments `on_unmet`, `timeout`; `execute` per 4.4. As built, `CallMethodNode`
    has its own helpers instead of one shared with `WaitConditionNode`: `_watch`
-   (one `VariableSubscription` per context shared by all watched variables, key
-   `call_method_wait_<pc>`), `_unwatch` (dropped before every call, so a callee
+   (one `VariableSubscription` per context shared by all watched variables, node
+   state `watched`), `_unwatch` (dropped before every call, so a callee
    that writes a watched variable cannot wake its own context), `_clear_wait`
-   (also deletes the deadline key `call_method_deadline_<pc>` and ends the wait
+   (also deletes the node state `deadline` and ends the wait
    trace) and `_would_pass` (check-only re-check after subscribing; the last of
    at most five cycles is a real call); `__eq__` and
    properties updated.
