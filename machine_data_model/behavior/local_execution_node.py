@@ -25,6 +25,7 @@ from machine_data_model.behavior.control_flow_node import (
 )
 from machine_data_model.behavior.execution_context import (
     ExecutionContext,
+    check_store_as,
     contains_template_variables,
     resolve_string_in_context,
     resolve_value,
@@ -441,11 +442,15 @@ class CallMethodNode(LocalExecutionNode):
             The list of positional arguments to pass to the method.
         _kwargs (dict[str, Any]):
             The dictionary of keyword arguments to pass to the method.
+        store_as (dict[str, str]):
+            The name each return value is stored under in the context. A return
+            value that is not in it keeps its own name.
 
     """
 
     _args: list[Any]
     _kwargs: dict[str, Any]
+    store_as: dict[str, str]
     _on_unmet: OnUnmet | None
     _timeout: float | None
 
@@ -457,6 +462,7 @@ class CallMethodNode(LocalExecutionNode):
         successors: list["ControlFlowNode"] | None = None,
         on_unmet: OnUnmet | str | None = None,
         timeout: float | None = None,
+        store_as: dict[str, str] | None = None,
     ):
         """Initialize a new CallMethodNode instance.
 
@@ -477,12 +483,17 @@ class CallMethodNode(LocalExecutionNode):
             timeout (float | None):
                 Seconds to wait for the `requires` of the callee to hold. Only
                 meaningful with `on_unmet = wait`.
+            store_as (dict[str, str] | None):
+                The name each return value is stored under in the context, by
+                the name of the return value. If not specified, every return
+                value is stored with its own name.
 
         Raises:
             ValueError:
                 If `on_unmet` is not `wait` or `fail`, if `timeout` is not a
-                positive finite number, or if `timeout` is given without
-                `on_unmet = wait`.
+                positive finite number, if `timeout` is given without
+                `on_unmet = wait`, or if `store_as` is not a mapping of
+                strings.
 
         """
         super().__init__(node=method_node, successors=successors)
@@ -490,6 +501,7 @@ class CallMethodNode(LocalExecutionNode):
         self._kwargs = kwargs
         self._on_unmet = self._validate_on_unmet(on_unmet)
         self._timeout = self._validate_timeout(timeout, self._on_unmet)
+        self.store_as = check_store_as(store_as)
 
     @staticmethod
     def _validate_on_unmet(on_unmet: OnUnmet | str | None) -> OnUnmet | None:
@@ -941,7 +953,7 @@ class CallMethodNode(LocalExecutionNode):
 
                 ret = ref_method.get_completed_return_values(pending_context_id)
                 assert ret is not None
-                context.set_all_values(**ret)
+                self._store(context, ret)
                 ref_method.delete_context(pending_context_id)
                 context.pop_node_state(_PENDING)
 
@@ -1062,8 +1074,22 @@ class CallMethodNode(LocalExecutionNode):
 
                 return execution_failure(list(res.messages or []))
 
-        context.set_all_values(**res.return_values)
+        self._store(context, res.return_values)
         return execution_success(list(res.messages or []))
+
+    def _store(self, context: ExecutionContext, values: dict[str, Any]) -> None:
+        """Store the return values of the callee in the context.
+
+        Args:
+            context (ExecutionContext):
+                The context of the control flow graph.
+            values (dict[str, Any]):
+                The return values of the callee, by name.
+
+        """
+        context.set_all_values(
+            **{self.store_as.get(k, k): v for k, v in values.items()}
+        )
 
     def __eq__(self, other: object) -> bool:
         """Check equality with another object.
@@ -1089,6 +1115,7 @@ class CallMethodNode(LocalExecutionNode):
             and self.kwargs == other.kwargs
             and self.on_unmet == other.on_unmet
             and self.timeout == other.timeout
+            and self.store_as == other.store_as
         )
 
 

@@ -606,6 +606,8 @@ def _call_method_node_representer(
         fields["on_unmet"] = node.on_unmet.value
     if node.timeout is not None:
         fields["timeout"] = node.timeout
+    if node.store_as:
+        fields["store_as"] = node.store_as
     return dumper.represent_mapping("tag:yaml.org,2002:CallMethodNode", fields)
 
 
@@ -625,14 +627,17 @@ def _call_remote_method_node_representer(
             A YAML mapping node representing the CallRemoteMethodNode.
 
     """
+    fields: dict[str, Any] = {
+        "method": node.node,
+        "remote_id": node.remote_id,
+        "args": node.args,
+        "kwargs": node.kwargs,
+    }
+    # Only when set, so a model without it dumps as it always did.
+    if node.store_as:
+        fields["store_as"] = node.store_as
     return dumper.represent_mapping(
-        "tag:yaml.org,2002:CallRemoteMethodNode",
-        {
-            "method": node.node,
-            "remote_id": node.remote_id,
-            "args": node.args,
-            "kwargs": node.kwargs,
-        },
+        "tag:yaml.org,2002:CallRemoteMethodNode", fields
     )
 
 

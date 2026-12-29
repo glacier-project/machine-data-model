@@ -91,6 +91,37 @@ def resolve_string_in_context(string: str, context: "ExecutionContext") -> Any:
     return string
 
 
+def check_store_as(store_as: Any) -> dict[str, str]:
+    """Check the `store_as` of a call node.
+
+    Args:
+        store_as (Any):
+            The value given to the node: `None`, or a mapping from the name of a
+            return value of the method to the name it is stored under in the
+            context.
+
+    Returns:
+        dict[str, str]:
+            The mapping, empty when `store_as` is `None`.
+
+    Raises:
+        ValueError:
+            If `store_as` is not a mapping of non-empty strings.
+
+    """
+    if store_as is None:
+        return {}
+    if not isinstance(store_as, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and k and v
+        for k, v in store_as.items()
+    ):
+        raise ValueError(
+            "store_as of a call must map return names to context names, "
+            f"got {store_as!r}"
+        )
+    return dict(store_as)
+
+
 def resolve_value(value: Any, context: "ExecutionContext") -> Any:
     """Resolve the value of a variable in the context.
 

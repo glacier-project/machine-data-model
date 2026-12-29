@@ -248,6 +248,26 @@ post-callbacks.
 These callbacks enable operations to be executed **before** or **after** the method invocation,
 allowing for user-defined interactions with the data model.
 
+#### Storing the results of a call
+
+A `CallMethodNode` or a `CallRemoteMethodNode` stores every return value of the
+method in the context under its own name. `store_as` gives a return value
+another name, like `store_as` of a read. It maps the name of a return value to
+the name it is stored under. A return value that is not in the map keeps its
+own name.
+
+```yaml
+cfg:
+  - !!CallMethodNode
+    method: "/unit/measure"
+    store_as:
+      result: "first_result"
+  - !!CallMethodNode
+    method: "/unit/measure"
+    store_as:
+      result: "second_result"
+```
+
 #### Choosing between two branches
 
 An `IfNode` in the CFG of a composite method evaluates a condition and runs one

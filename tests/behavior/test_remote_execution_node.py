@@ -137,6 +137,41 @@ class TestRemoteExecutionNode:
         for param in method_node.returns:
             assert param.read() == context.get_value(param.name)
 
+    def test_call_remote_node_store_as(self) -> None:
+        method_node = get_dummy_method_node(method_types=[AsyncMethodNode])
+        renamed, *kept = method_node.returns
+        assert kept, "the check needs a return value that keeps its name"
+        context = ExecutionContext(str(uuid.uuid4()))
+        c_remote_node = CallRemoteMethodNode(
+            method_node=method_node.qualified_name,
+            remote_id="remote",
+            args=[],
+            kwargs={},
+            store_as={renamed.name: "renamed"},
+        )
+        c_remote_node.set_message_builder(
+            FrostMessageBuilder(sender="local", protocol_version=(1, 0, 0))
+        )
+        msg = c_remote_node.execute(context).messages[0]
+        response = FrostMessageBuilder(
+            sender="remote", protocol_version=(1, 0, 0)
+        ).build_method_completed_message(
+            target="local",
+            node=method_node.qualified_name,
+            args=[],
+            kwargs={},
+            ret={param.name: param.read() for param in method_node.returns},
+            correlation_id=msg.correlation_id,
+        )
+
+        assert c_remote_node.handle_response(context, response)
+        assert c_remote_node.execute(context).success
+
+        assert context.get_value("renamed") == renamed.read()
+        assert not context.has_value(renamed.name)
+        for param in kept:
+            assert context.get_value(param.name) == param.read()
+
     @pytest.mark.parametrize(
         "variable_node",
         [

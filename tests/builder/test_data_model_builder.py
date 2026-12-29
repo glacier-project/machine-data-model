@@ -412,6 +412,33 @@ class TestDataModelBuilder:
         assert node.args == [12, "param"]
         assert node.kwargs == {"option": True}
 
+    @pytest.mark.parametrize("tag", ["CallMethodNode", "CallRemoteMethodNode"])
+    def test_build_call_node_store_as(self, tag: str) -> None:
+        import machine_data_model.builder.data_model_dumper  # noqa: F401
+
+        yaml_content = f"""
+            !!{tag}
+            method: "m"
+            remote_id: "server_1"
+            store_as:
+                ret_a: "local_a"
+        """
+        if tag == "CallMethodNode":
+            yaml_content = yaml_content.replace('remote_id: "server_1"', "")
+
+        node = yaml.safe_load(yaml_content)
+
+        assert node.store_as == {"ret_a": "local_a"}
+        # The dump keeps it, and reads back as the same node.
+        assert yaml.safe_load(yaml.dump(node)) == node
+
+    @pytest.mark.parametrize("store_as", ['"local_a"', "{ret_a: 1}", '{"": x}'])
+    def test_build_call_node_bad_store_as(self, store_as: str) -> None:
+        with pytest.raises(ValueError, match="store_as"):
+            yaml.safe_load(
+                f'!!CallMethodNode {{method: "m", store_as: {store_as}}}'
+            )
+
     def test_build_read_remote_variable_node(self) -> None:
         """
         Test ReadRemoteVariableNode build from YAML.

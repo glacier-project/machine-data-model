@@ -61,6 +61,26 @@ class TestLocalExecutionNode:
         for param in method_node.returns:
             assert param.read() == context.get_value(param.name)
 
+    def test_call_method_node_store_as(self) -> None:
+        method_node = get_dummy_method_node(method_types=[AsyncMethodNode])
+        renamed, *kept = method_node.returns
+        assert kept, "the check needs a return value that keeps its name"
+        context = ExecutionContext(str(uuid.uuid4()))
+        c_method_node = CallMethodNode(
+            method_node=method_node.qualified_name,
+            args=[],
+            kwargs=get_default_kwargs(method_node),
+            store_as={renamed.name: "renamed"},
+        )
+        c_method_node.set_ref_node(method_node)
+
+        assert c_method_node.execute(context).success
+
+        assert context.get_value("renamed") == renamed.read()
+        assert not context.has_value(renamed.name)
+        for param in kept:
+            assert context.get_value(param.name) == param.read()
+
     @pytest.mark.parametrize(
         "variable_node",
         [
@@ -175,7 +195,13 @@ class TestLocalExecutionNode:
         assert callbacks
         assert callbacks[0][0] == context.id()
 
-    def test_nested_composite_method_call(self) -> None:
+    @pytest.mark.parametrize(
+        "store_as, stored",
+        [(None, "child_result"), ({"child_result": "renamed"}, "renamed")],
+    )
+    def test_nested_composite_method_call(
+        self, store_as: dict[str, str] | None, stored: str
+    ) -> None:
         root = FolderNode(name="root", description="Root folder")
         source_var = NumericalVariableNode(
             name="source_var",
@@ -231,10 +257,11 @@ class TestLocalExecutionNode:
                         method_node=child_method.qualified_name,
                         args=[],
                         kwargs={},
+                        store_as=store_as,
                     ),
                     WriteVariableNode(
                         variable_node=target_var.qualified_name,
-                        value="${child_result}",
+                        value=f"${{{stored}}}",
                     ),
                     ReadVariableNode(
                         variable_node=target_var.qualified_name,
@@ -265,7 +292,7 @@ class TestLocalExecutionNode:
         assert not child_result.messages
         assert parent_method.is_terminated(parent_context_id)
         assert not parent_context.is_active()
-        assert parent_context.get_value("child_result") == 2
+        assert parent_context.get_value(stored) == 2
         assert parent_context.get_value(parent_return.name) == 2
         assert target_var.read() == 2
 

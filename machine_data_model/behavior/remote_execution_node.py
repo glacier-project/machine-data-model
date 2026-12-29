@@ -20,6 +20,7 @@ from machine_data_model.behavior.control_flow_node import (
 from machine_data_model.behavior.execution_context import (
     ControlFlowStatus,
     ExecutionContext,
+    check_store_as,
     resolve_string_in_context,
     resolve_value,
 )
@@ -409,6 +410,9 @@ class CallRemoteMethodNode(RemoteExecutionNode):
             The positional arguments to pass to the remote method.
         kwargs (dict[str, Any]):
             The keyword arguments to pass to the remote method.
+        store_as (dict[str, str]):
+            The name each return value is stored under in the context. A return
+            value that is not in it keeps its own name.
 
     """
 
@@ -416,6 +420,7 @@ class CallRemoteMethodNode(RemoteExecutionNode):
 
     args: list[Any]
     kwargs: dict[str, Any]
+    store_as: dict[str, str]
 
     def __init__(
         self,
@@ -424,6 +429,7 @@ class CallRemoteMethodNode(RemoteExecutionNode):
         args: list[Any],
         kwargs: dict[str, Any],
         successors: list[ControlFlowNode] | None = None,
+        store_as: dict[str, str] | None = None,
     ):
         """Initialize a new CallRemoteMethodNode instance.
 
@@ -440,11 +446,20 @@ class CallRemoteMethodNode(RemoteExecutionNode):
             successors (list[ControlFlowNode] | None):
                 A list of control flow nodes that are successors of the current
                 node.
+            store_as (dict[str, str] | None):
+                The name each return value is stored under in the context, by
+                the name of the return value. If not specified, every return
+                value is stored with its own name.
+
+        Raises:
+            ValueError:
+                If `store_as` is not a mapping of strings.
 
         """
         super().__init__(method_node, remote_id, successors)
         self.args = args
         self.kwargs = kwargs
+        self.store_as = check_store_as(store_as)
 
     @override
     def _validate_response(
@@ -478,7 +493,12 @@ class CallRemoteMethodNode(RemoteExecutionNode):
             return False
 
         # add all return values to the context
-        context.set_all_values(**response.payload.ret)
+        context.set_all_values(
+            **{
+                self.store_as.get(k, k): v
+                for k, v in response.payload.ret.items()
+            }
+        )
 
         return True
 
@@ -527,6 +547,7 @@ class CallRemoteMethodNode(RemoteExecutionNode):
             super().__eq__(other)
             and self.args == other.args
             and self.kwargs == other.kwargs
+            and self.store_as == other.store_as
         )
 
 

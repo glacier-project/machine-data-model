@@ -537,6 +537,7 @@ def _get_call_method_node(
         "kwargs": {},
         "on_unmet": None,
         "timeout": None,
+        "store_as": None,
     }
     kwargs = _build_kwargs(data, default_kwargs)
     return CallMethodNode(
@@ -545,6 +546,7 @@ def _get_call_method_node(
         kwargs=kwargs["kwargs"],
         on_unmet=kwargs["on_unmet"],
         timeout=kwargs["timeout"],
+        store_as=kwargs["store_as"],
     )
 
 
@@ -565,11 +567,12 @@ def _get_call_remote_method_node(
 
     """
     data = loader.construct_mapping(node, deep=True)
-    default_kwargs = {
+    default_kwargs: dict[str, Any] = {
         "method": "",
         "remote_id": "",
         "args": [],
         "kwargs": {},
+        "store_as": None,
     }
     kwargs = _build_kwargs(data, default_kwargs)
     return CallRemoteMethodNode(
@@ -577,6 +580,7 @@ def _get_call_remote_method_node(
         remote_id=kwargs["remote_id"],
         args=kwargs["args"],
         kwargs=kwargs["kwargs"],
+        store_as=kwargs["store_as"],
     )
 
 
